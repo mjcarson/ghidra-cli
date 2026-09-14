@@ -1,0 +1,551 @@
+//! Typed data models returned by the async [`crate::Ghidra`] library API.
+//!
+//! Each struct mirrors the JSON shape produced by a handler in the Java bridge
+//! (`src/ghidra/scripts/GhidraCliBridge.java`). Fields that a given handler may
+//! omit (or that vary across Ghidra versions) are `Option`/`Vec` with
+//! `#[serde(default)]` so deserialization tolerates bridge drift. All models
+//! derive both `Serialize` and `Deserialize` so callers can round-trip them.
+
+use serde::{Deserialize, Serialize};
+
+/// Options controlling a `list` query (the only two parameters the bridge's
+/// list handlers actually honor server-side).
+///
+/// Client-side sorting, field projection, and pagination are intentionally left
+/// to the caller: operate on the returned `Vec` in Rust.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct ListOptions {
+    /// Maximum number of rows to return (`None` = bridge/config default).
+    pub limit: Option<usize>,
+    /// Case-insensitive substring filter applied to the item's primary name.
+    pub filter: Option<String>,
+}
+
+impl ListOptions {
+    /// Create empty options (no limit, no filter).
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use ghidra_cli::models::ListOptions;
+    ///
+    /// let opts = ListOptions::new().limit(50).filter("crypto");
+    /// assert_eq!(opts.limit, Some(50));
+    /// ```
+    pub fn new() -> Self {
+        // start from the all-default (unbounded, unfiltered) options
+        Self::default()
+    }
+
+    /// Set the maximum number of rows to return.
+    ///
+    /// # Arguments
+    ///
+    /// * `limit` - The row cap to request from the bridge
+    pub fn limit(mut self, limit: usize) -> Self {
+        // record the requested cap
+        self.limit = Some(limit);
+        self
+    }
+
+    /// Set the case-insensitive name substring filter.
+    ///
+    /// # Arguments
+    ///
+    /// * `filter` - The substring the item's name must contain
+    pub fn filter<S: Into<String>>(mut self, filter: S) -> Self {
+        // record the requested name filter
+        self.filter = Some(filter.into());
+        self
+    }
+}
+
+/// A function as reported by `list_functions` / `get_function`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Function {
+    /// The function's (possibly auto-generated) name.
+    pub name: String,
+    /// The entry-point address as a hex string (Ghidra format, no `0x`).
+    pub address: String,
+    /// The number of addresses in the function body.
+    pub size: u64,
+    /// The C-style prototype string, when Ghidra can render one.
+    #[serde(default)]
+    pub signature: Option<String>,
+    /// The entry-point address (duplicated by the bridge for convenience).
+    pub entry_point: String,
+    /// The calling convention name, when known.
+    #[serde(default)]
+    pub calling_convention: Option<String>,
+    /// The declared parameters (populated by richer handlers only).
+    #[serde(default)]
+    pub parameters: Vec<Parameter>,
+    /// The decompiler-recovered local variables (richer handlers only).
+    #[serde(default)]
+    pub local_variables: Vec<LocalVariable>,
+    /// Names/addresses this function calls (richer handlers only).
+    #[serde(default)]
+    pub calls: Vec<String>,
+    /// Names/addresses that call this function (richer handlers only).
+    #[serde(default)]
+    pub called_by: Vec<String>,
+    /// The decompiled C source, when included by the handler.
+    #[serde(default)]
+    pub decompiled: Option<String>,
+    /// The function's plate/EOL comment, when present.
+    #[serde(default)]
+    pub comment: Option<String>,
+}
+
+/// A declared function parameter (from list-style handlers).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Parameter {
+    /// The parameter name.
+    pub name: String,
+    /// The parameter's data type name.
+    pub data_type: String,
+    /// The zero-based parameter position.
+    pub ordinal: u32,
+}
+
+/// A recovered local variable (from list-style handlers).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LocalVariable {
+    /// The variable name.
+    pub name: String,
+    /// The variable's data type name.
+    pub data_type: String,
+    /// The stack offset, when the variable is stack-allocated.
+    #[serde(default)]
+    pub stack_offset: Option<i32>,
+}
+
+/// The result of a `decompile` request.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DecompileResult {
+    /// The decompiled function's name.
+    pub name: String,
+    /// The function's entry-point address.
+    pub address: String,
+    /// The C-style prototype string, when available.
+    #[serde(default)]
+    pub signature: Option<String>,
+    /// The decompiled C source code.
+    pub code: String,
+    /// Parameter details, present only when `with_params` was requested.
+    #[serde(default)]
+    pub params: Vec<DecompiledSymbol>,
+    /// Local variable details, present only when `with_vars` was requested.
+    #[serde(default)]
+    pub vars: Vec<DecompiledSymbol>,
+}
+
+/// A parameter or local variable from the decompiler's high-function view.
+///
+/// Distinct from [`Parameter`]/[`LocalVariable`]: the decompiler reports a
+/// `type`/`size`/`storage` triple rather than an ordinal/stack-offset.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DecompiledSymbol {
+    /// The symbol name.
+    pub name: String,
+    /// The data type name (bridge key is `type`).
+    #[serde(rename = "type")]
+    pub type_name: String,
+    /// The size in bytes.
+    pub size: i64,
+    /// The storage location as rendered by Ghidra (e.g. `EAX:4`).
+    pub storage: String,
+}
+
+/// A defined string as reported by `list_strings`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct StringData {
+    /// The string's address as a hex string.
+    pub address: String,
+    /// The decoded string value.
+    pub value: String,
+    /// The string length in characters.
+    pub length: usize,
+    /// The detected encoding, when reported.
+    #[serde(default)]
+    pub encoding: Option<String>,
+    /// Addresses that reference this string, when included.
+    #[serde(default)]
+    pub references: Vec<String>,
+}
+
+/// A symbol as reported by `symbol_list` / `symbol_get`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Symbol {
+    /// The symbol name.
+    pub name: String,
+    /// The symbol's address as a hex string.
+    pub address: String,
+    /// The symbol type (e.g. `Function`, `Label`, `Parameter`). The bridge emits
+    /// this under the `type` key.
+    #[serde(rename = "type")]
+    pub symbol_type: String,
+    /// The containing namespace, when not global.
+    #[serde(default)]
+    pub namespace: Option<String>,
+    /// The symbol source (e.g. `USER_DEFINED`, `IMPORTED`).
+    #[serde(default)]
+    pub source: Option<String>,
+}
+
+/// A memory block/section from `memory_map`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MemoryBlock {
+    /// The block name (e.g. `.text`).
+    pub name: String,
+    /// The start address as a hex string.
+    pub start: String,
+    /// The (inclusive) end address as a hex string.
+    pub end: String,
+    /// The block size in bytes.
+    pub size: u64,
+    /// The permission string (some subset of `rwx`).
+    pub permissions: String,
+    /// Whether the block has initialized bytes on disk.
+    #[serde(default)]
+    pub is_initialized: bool,
+    /// Whether the block is loaded into the image.
+    #[serde(default)]
+    pub is_loaded: bool,
+}
+
+/// A disassembled instruction from `disasm`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Instruction {
+    /// The instruction address as a hex string.
+    pub address: String,
+    /// The instruction mnemonic.
+    pub mnemonic: String,
+    /// The rendered operand string, when present.
+    #[serde(default)]
+    pub operands: Option<String>,
+    /// The raw instruction bytes as a hex string, when present.
+    #[serde(default)]
+    pub bytes: Option<String>,
+    /// The instruction length in bytes, when present.
+    #[serde(default)]
+    pub length: Option<u32>,
+    /// The control-flow type, when present.
+    #[serde(default)]
+    pub flow_type: Option<String>,
+}
+
+/// A comment as reported by `comment_list` / `comment_get`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Comment {
+    /// The commented address as a hex string.
+    pub address: String,
+    /// The comment kind (e.g. `EOL`, `PRE`, `PLATE`). The bridge emits this under
+    /// the `type` key.
+    #[serde(rename = "type")]
+    pub comment_type: String,
+    /// The comment text.
+    pub text: String,
+}
+
+/// The set of comments at a single address, as reported by `comment_get`.
+///
+/// Unlike `comment_list` (which yields flat [`Comment`] rows), `comment_get`
+/// groups every comment kind present at one address under a single object.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CommentSet {
+    /// The address these comments are attached to, as a hex string.
+    pub address: String,
+    /// The comments present at the address (one per kind that is set).
+    #[serde(default)]
+    pub comments: Vec<CommentEntry>,
+}
+
+/// One comment within a [`CommentSet`] (no address; it is on the parent).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CommentEntry {
+    /// The comment kind (bridge key is `type`, e.g. `EOL`, `PRE`, `PLATE`).
+    #[serde(rename = "type")]
+    pub comment_type: String,
+    /// The comment text.
+    pub text: String,
+}
+
+/// A data type as reported by `type_list` / `type_get`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DataType {
+    /// The data type name.
+    pub name: String,
+    /// The category path, when present.
+    #[serde(default)]
+    pub category: Option<String>,
+    /// The type's size in bytes, when known. Signed because Ghidra reports `-1`
+    /// for types with no fixed length.
+    #[serde(default)]
+    pub size: Option<i64>,
+    /// A human-readable description, when present.
+    #[serde(default)]
+    pub description: Option<String>,
+}
+
+/// A cross-reference as reported by the `xrefs_*` handlers.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct XRef {
+    /// The source address as a hex string.
+    pub from: String,
+    /// The destination address as a hex string.
+    pub to: String,
+    /// The reference type (e.g. `CALL`, `DATA`, `READ`).
+    pub ref_type: String,
+    /// The function containing the source address, when known.
+    #[serde(default)]
+    pub from_function: Option<String>,
+    /// The function containing the destination address, when known.
+    #[serde(default)]
+    pub to_function: Option<String>,
+    /// The reference direction (`to`/`from`), when the handler tags it.
+    #[serde(default)]
+    pub direction: Option<String>,
+}
+
+/// A call graph as reported by `graph_calls`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GraphResult {
+    /// The graph nodes (one per function).
+    pub nodes: Vec<GraphNode>,
+    /// The graph edges (one per call reference).
+    pub edges: Vec<GraphEdge>,
+    /// The node count reported by the bridge, when present.
+    #[serde(default)]
+    pub node_count: Option<usize>,
+    /// The edge count reported by the bridge, when present.
+    #[serde(default)]
+    pub edge_count: Option<usize>,
+}
+
+/// A node in a [`GraphResult`].
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GraphNode {
+    /// The node identifier (the function's entry-point address).
+    pub id: String,
+    /// The function name, when present.
+    #[serde(default)]
+    pub name: Option<String>,
+    /// The function address, when present.
+    #[serde(default)]
+    pub address: Option<String>,
+}
+
+/// An edge in a [`GraphResult`].
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GraphEdge {
+    /// The source node id (caller address).
+    pub from: String,
+    /// The destination node id (callee address).
+    pub to: String,
+    /// The edge type (bridge key is `type`, e.g. `call`).
+    #[serde(rename = "type", default)]
+    pub edge_type: Option<String>,
+}
+
+/// Program metadata as reported by `program_info` and `list_programs` entries.
+///
+/// The two handlers overlap but do not report identical fields, so everything
+/// beyond `name` is optional.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ProgramInfo {
+    /// The program (domain file) name.
+    pub name: String,
+    /// The original executable path, when known.
+    #[serde(default)]
+    pub executable_path: Option<String>,
+    /// The executable format (e.g. `ELF`, `PE`), when known.
+    #[serde(default)]
+    pub executable_format: Option<String>,
+    /// The detected compiler, when known.
+    #[serde(default)]
+    pub compiler: Option<String>,
+    /// The language/processor spec string, when known.
+    #[serde(default)]
+    pub language: Option<String>,
+    /// The image base address, when known.
+    #[serde(default)]
+    pub image_base: Option<String>,
+    /// The minimum mapped address, when known.
+    #[serde(default)]
+    pub min_address: Option<String>,
+    /// The maximum mapped address, when known.
+    #[serde(default)]
+    pub max_address: Option<String>,
+    /// The number of functions, when known.
+    #[serde(default)]
+    pub function_count: Option<u64>,
+    /// The project-relative path (from `list_programs`), when present.
+    #[serde(default)]
+    pub path: Option<String>,
+    /// The domain-file content type (from `list_programs`), when present.
+    #[serde(rename = "type", default)]
+    pub content_type: Option<String>,
+    /// The domain-file version (from `list_programs`), when present.
+    #[serde(default)]
+    pub version: Option<i64>,
+    /// Whether this is the bridge's current program (from `list_programs`).
+    #[serde(default)]
+    pub current: Option<bool>,
+    /// Whether the program appears analyzed (from `list_programs`).
+    #[serde(default)]
+    pub analyzed: Option<bool>,
+}
+
+/// The result of an `analyze` operation.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AnalyzeResult {
+    /// The bridge status string (typically `success`).
+    #[serde(default)]
+    pub status: Option<String>,
+    /// The analyzed program's name.
+    #[serde(default)]
+    pub program: Option<String>,
+    /// The function count after analysis.
+    #[serde(default)]
+    pub function_count: Option<u64>,
+}
+
+/// The result of importing a binary via [`crate::Ghidra::import`].
+///
+/// Assembled by the library facade (the bridge's `import` handler reports only
+/// `status`/`program`; `analyzed` records whether the facade also ran analysis).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ImportResult {
+    /// The imported program's name.
+    pub program: String,
+    /// Whether auto-analysis was run as part of the import.
+    pub analyzed: bool,
+}
+
+/// The result of a `read_memory` request.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MemoryRead {
+    /// The base address that was read, as a hex string.
+    pub address: String,
+    /// The number of bytes actually read.
+    pub size: usize,
+    /// The read bytes as a lowercase hex string.
+    pub hex: String,
+    /// The bytes reinterpreted as 8-byte little-endian pointers.
+    #[serde(default)]
+    pub pointers: Vec<MemoryPointer>,
+}
+
+/// One 8-byte pointer-sized window from a [`MemoryRead`].
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MemoryPointer {
+    /// The byte offset of this window within the read.
+    pub offset: usize,
+    /// The absolute address of this window, as a hex string.
+    pub address: String,
+    /// The little-endian value at this window, as a hex string.
+    pub value: String,
+    /// The function this value points at, when it resolves to one.
+    #[serde(default)]
+    pub function: Option<String>,
+}
+
+/// Program statistics from `stats` (the bridge nests these under a `stats` key,
+/// which the facade unwraps before deserializing).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Stats {
+    /// The number of functions.
+    #[serde(default)]
+    pub functions: Option<u64>,
+    /// The number of symbols.
+    #[serde(default)]
+    pub symbols: Option<u64>,
+    /// The number of defined strings.
+    #[serde(default)]
+    pub strings: Option<u64>,
+    /// The number of imported symbols.
+    #[serde(default)]
+    pub imports: Option<u64>,
+    /// The number of exported entry points.
+    #[serde(default)]
+    pub exports: Option<u64>,
+    /// The total mapped memory size in bytes.
+    #[serde(default)]
+    pub memory_size: Option<u64>,
+    /// The number of memory sections/blocks.
+    #[serde(default)]
+    pub sections: Option<u64>,
+    /// The number of data types in the type manager.
+    #[serde(default)]
+    pub data_types: Option<u64>,
+    /// The number of disassembled instructions.
+    #[serde(default)]
+    pub instructions: Option<u64>,
+    /// The program name.
+    #[serde(default)]
+    pub program_name: Option<String>,
+    /// The executable format.
+    #[serde(default)]
+    pub executable_format: Option<String>,
+    /// The detected compiler.
+    #[serde(default)]
+    pub compiler: Option<String>,
+}
+
+/// A binary-patch result from `patch_bytes` / `patch_nop`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PatchResult {
+    /// The bridge status string.
+    pub status: String,
+    /// The patched address, when reported.
+    #[serde(default)]
+    pub address: Option<String>,
+    /// The number of bytes written, when reported.
+    #[serde(default)]
+    pub bytes_written: Option<usize>,
+    /// The original bytes (pre-patch) as a hex string, when reported.
+    #[serde(default)]
+    pub original_bytes: Option<String>,
+}
+
+/// An export result from `patch_export` / `program_export`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ExportResult {
+    /// The bridge status string.
+    pub status: String,
+    /// The output path written to, when reported.
+    #[serde(default)]
+    pub path: Option<String>,
+    /// The output size in bytes, when reported.
+    #[serde(default)]
+    pub size: Option<u64>,
+}
+
+/// A generic result for mutation commands (rename/create/delete/set/apply).
+///
+/// The bridge echoes a small, command-specific object; every field here is
+/// optional so a single type can carry them all. The command already fails
+/// (returns `Err`) on `status:"error"`, so a returned `MutationResult` means
+/// the operation succeeded.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct MutationResult {
+    /// The bridge status string (e.g. `renamed`, `created`, `deleted`).
+    #[serde(default)]
+    pub status: Option<String>,
+    /// A human-readable message, when the handler includes one.
+    #[serde(default)]
+    pub message: Option<String>,
+    /// The affected item's name, when reported.
+    #[serde(default)]
+    pub name: Option<String>,
+    /// The previous name (for rename operations), when reported.
+    #[serde(default)]
+    pub old_name: Option<String>,
+    /// The new name (for rename operations), when reported.
+    #[serde(default)]
+    pub new_name: Option<String>,
+    /// The affected address, when reported.
+    #[serde(default)]
+    pub address: Option<String>,
+}

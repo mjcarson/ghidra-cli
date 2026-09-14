@@ -1,138 +1,21 @@
 //! Test schema definitions and validation.
 //!
-//! Defines data structures matching the CLI's JSON output format.
-//! These are used for type-safe parsing and validation in tests.
+//! The core data structures are re-exported from the library's public
+//! [`ghidra_cli::models`] module, so these tests validate the exact same types
+//! the async `Ghidra` API returns (no drift between test and library shapes).
+//! A few test-only shapes that the library does not model identically
+//! (`DisasmResult`, `StatsResult`, `ResultWrapper`, and the graph types whose
+//! node uses a `label` field here) remain defined locally below.
 
 #![allow(dead_code)]
 
 use serde::Deserialize;
 
-/// Function information from `ghidra function list`.
-#[derive(Debug, Clone, Deserialize)]
-pub struct Function {
-    pub name: String,
-    pub address: String,
-    pub size: u64,
-    #[serde(default)]
-    pub signature: Option<String>,
-    pub entry_point: String,
-    #[serde(default)]
-    pub calling_convention: Option<String>,
-    #[serde(default)]
-    pub parameters: Vec<Parameter>,
-    #[serde(default)]
-    pub local_variables: Vec<LocalVariable>,
-    #[serde(default)]
-    pub calls: Vec<String>,
-    #[serde(default)]
-    pub called_by: Vec<String>,
-    #[serde(default)]
-    pub decompiled: Option<String>,
-    #[serde(default)]
-    pub comment: Option<String>,
-}
-
-#[derive(Debug, Clone, Deserialize)]
-pub struct Parameter {
-    pub name: String,
-    pub data_type: String,
-    pub ordinal: u32,
-}
-
-#[derive(Debug, Clone, Deserialize)]
-pub struct LocalVariable {
-    pub name: String,
-    pub data_type: String,
-    #[serde(default)]
-    pub stack_offset: Option<i32>,
-}
-
-/// String data from `ghidra strings list`.
-#[derive(Debug, Clone, Deserialize)]
-pub struct StringData {
-    pub address: String,
-    pub value: String,
-    pub length: usize,
-    #[serde(default)]
-    pub encoding: Option<String>,
-    #[serde(default)]
-    pub references: Vec<String>,
-}
-
-/// Symbol from `ghidra symbol list`.
-#[derive(Debug, Clone, Deserialize)]
-pub struct Symbol {
-    pub name: String,
-    pub address: String,
-    pub symbol_type: String,
-    #[serde(default)]
-    pub namespace: Option<String>,
-    #[serde(default)]
-    pub source: Option<String>,
-}
-
-/// Memory block from `ghidra memory map`.
-#[derive(Debug, Clone, Deserialize)]
-pub struct MemoryBlock {
-    pub name: String,
-    pub start: String,
-    pub end: String,
-    pub size: u64,
-    pub permissions: String,
-    #[serde(default)]
-    pub is_initialized: bool,
-    #[serde(default)]
-    pub is_loaded: bool,
-}
-
-/// Instruction from disassembly output.
-#[derive(Debug, Clone, Deserialize)]
-pub struct Instruction {
-    pub address: String,
-    pub mnemonic: String,
-    #[serde(default)]
-    pub operands: Option<String>,
-    #[serde(default)]
-    pub bytes: Option<String>,
-    #[serde(default)]
-    pub length: Option<u32>,
-    #[serde(default)]
-    pub flow_type: Option<String>,
-}
-
-/// Comment from `ghidra comment` commands.
-#[derive(Debug, Clone, Deserialize)]
-pub struct Comment {
-    pub address: String,
-    pub comment_type: String,
-    pub text: String,
-}
-
-/// Data type from `ghidra type` commands.
-#[derive(Debug, Clone, Deserialize)]
-pub struct DataType {
-    pub name: String,
-    #[serde(default)]
-    pub category: Option<String>,
-    #[serde(default)]
-    pub size: Option<u64>,
-    #[serde(default)]
-    pub description: Option<String>,
-}
-
-/// Cross-reference from `ghidra xref` commands.
-#[derive(Debug, Clone, Deserialize)]
-pub struct XRef {
-    pub from: String,
-    pub to: String,
-    pub ref_type: String,
-    #[serde(default)]
-    pub from_function: Option<String>,
-    #[serde(default)]
-    pub to_function: Option<String>,
-    #[serde(default)]
-    pub direction: Option<String>,
-}
+// Reuse the library's typed models for everything the two sides share.
+pub use ghidra_cli::models::{
+    Comment, DataType, ExportResult, Function, Instruction, LocalVariable, MemoryBlock, Parameter,
+    PatchResult, StringData, Symbol, XRef,
+};
 
 /// Wrapper for lists of items with optional metadata.
 #[derive(Debug, Deserialize)]
@@ -152,28 +35,6 @@ pub struct DisasmResult {
     pub start_address: Option<String>,
     #[serde(default)]
     pub end_address: Option<String>,
-}
-
-/// Patch operation result.
-#[derive(Debug, Deserialize)]
-pub struct PatchResult {
-    pub status: String,
-    #[serde(default)]
-    pub address: Option<String>,
-    #[serde(default)]
-    pub bytes_written: Option<usize>,
-    #[serde(default)]
-    pub original_bytes: Option<String>,
-}
-
-/// Export result from `ghidra patch export`.
-#[derive(Debug, Deserialize)]
-pub struct ExportResult {
-    pub status: String,
-    #[serde(default)]
-    pub path: Option<String>,
-    #[serde(default)]
-    pub size: Option<u64>,
 }
 
 /// Stats result from `ghidra stats`.
@@ -196,6 +57,9 @@ pub struct StatsResult {
 }
 
 /// Graph result for call graph operations.
+///
+/// Kept local (not re-exported from the library) because these tests read a
+/// `label` node field, whereas the library's `GraphNode` exposes `name`.
 #[derive(Debug, Deserialize)]
 pub struct GraphResult {
     pub nodes: Vec<GraphNode>,

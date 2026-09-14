@@ -35,8 +35,19 @@ tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 tracing-appender = "0.2"
 
-# Async runtime (only needed for setup command's HTTP downloads)
-tokio = { version = "1.35", features = ["rt", "io-util", "time", "net"] }
+# Async runtime. Powers the setup command's HTTP downloads AND the async
+# library API (`Ghidra` facade): `net`/`io-util`/`time` for the async TCP wire
+# client, `sync` for the per-bridge command mutex, `macros`/`rt-multi-thread`
+# for `#[tokio::test]` and any `block_on` entry points.
+tokio = { version = "1.35", features = [
+    "rt",
+    "rt-multi-thread",
+    "macros",
+    "io-util",
+    "time",
+    "net",
+    "sync",
+] }
 
 # Time
 chrono = { version = "0.4", features = ["serde"] }
@@ -66,8 +77,16 @@ strsim = "0.11"
 # Cross-platform support
 dunce = "1.0" # Windows path handling
 
-# Setup command dependencies
-reqwest = { version = "0.11", features = ["json", "stream", "rustls-tls"] }
+# Setup command dependencies.
+# `default-features = false` drops reqwest's default `native-tls`/OpenSSL backend
+# (we use rustls via `rustls-tls`), which removes the openssl-sys C dependency —
+# keeping HTTPS working while allowing fully static musl builds for the Docker
+# integration test image.
+reqwest = { version = "0.11", default-features = false, features = [
+    "json",
+    "stream",
+    "rustls-tls",
+] }
 zip = "0.6"
 futures-util = "0.3"
 indicatif = "0.17"

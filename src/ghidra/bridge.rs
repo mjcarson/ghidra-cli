@@ -938,7 +938,7 @@ fn bridge_failure_hint(output: &str) -> String {
 
 /// Find the analyzeHeadless script.
 pub fn find_headless_script(ghidra_install_dir: &Path) -> Result<PathBuf> {
-    let support_dir = ghidra_install_dir.join("support");
+    let support_dir = ghidra_install_dir.join("bin");
 
     #[cfg(unix)]
     let script_name = "analyzeHeadless";

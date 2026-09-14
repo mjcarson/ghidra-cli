@@ -302,6 +302,53 @@ public class GhidraCliBridge extends GhidraScript {
         return result;
     }
 
+    // --- Decompilation Helpers ---
+
+    /**
+     * Resolve the per-function decompiler timeout in seconds.
+     *
+     * Reads the optional GHIDRA_CLI_DECOMPILE_TIMEOUT environment variable and
+     * falls back to 30s (Ghidra's usual default) when it is unset or garbage.
+     * This lets callers raise the ceiling for large/obfuscated functions that
+     * legitimately exceed 30s, mirroring the GHIDRA_CLI_OP_TIMEOUT convention on
+     * the Rust side.
+     */
+    private int decompileTimeoutSecs() {
+        // read the optional override, tolerating unset or non-numeric values
+        String raw = System.getenv("GHIDRA_CLI_DECOMPILE_TIMEOUT");
+        if (raw != null) {
+            try {
+                int secs = Integer.parseInt(raw.trim());
+                // ignore non-positive values and use the default instead
+                if (secs > 0) {
+                    return secs;
+                }
+            } catch (NumberFormatException e) {
+                // fall through to the default on unparseable input
+            }
+        }
+        return 30;
+    }
+
+    /**
+     * Build a descriptive failure message for a decompilation that did not
+     * complete, surfacing Ghidra's own reason instead of a bare string.
+     *
+     * @param func    the function whose decompilation failed
+     * @param results the incomplete decompile results (may carry an error message)
+     */
+    private String decompileFailureMessage(Function func, DecompileResults results) {
+        // prefer Ghidra's own error message; it is usually the real cause
+        String reason = results != null ? results.getErrorMessage() : null;
+        if (reason == null || reason.isEmpty()) {
+            // an empty reason almost always means the decompiler hit the timeout
+            reason = "no error message (likely timed out after " + decompileTimeoutSecs() + "s)";
+        }
+        // include the function name and entry point for analyst context
+        return "Decompilation failed for " + func.getName()
+                + " @ " + func.getEntryPoint() + ": " + reason;
+    }
+
     // --- Address Resolution ---
 
     private Address resolveAddress(String addrStr) {
@@ -763,10 +810,13 @@ public class GhidraCliBridge extends GhidraScript {
 
         DecompInterface decompiler = new DecompInterface();
         try {
-            decompiler.openProgram(currentProgram);
+            // bail out early if the decompiler cannot open the program
+            if (!decompiler.openProgram(currentProgram)) {
+                return errorResult("Could not open program in decompiler for " + func.getName());
+            }
 
             TaskMonitor mon = new ConsoleTaskMonitor();
-            DecompileResults results = decompiler.decompileFunction(func, 30, mon);
+            DecompileResults results = decompiler.decompileFunction(func, decompileTimeoutSecs(), mon);
 
             if (results.decompileCompleted()) {
                 String code = results.getDecompiledFunction().getC();
@@ -832,7 +882,7 @@ public class GhidraCliBridge extends GhidraScript {
 
                 return result;
             } else {
-                return errorResult("Decompilation failed");
+                return errorResult(decompileFailureMessage(func, results));
             }
         } finally {
             decompiler.dispose();
@@ -1560,6 +1610,34 @@ public class GhidraCliBridge extends GhidraScript {
             } else {
                 return data;
             }
+        } else if ("gzf".equals(exportFormat.toLowerCase())) {
+            // GZF is a packed copy of the program's database. The bridge script
+            // itself runs inside a long-lived headless transaction, so the
+            // in-memory Exporter path (GzfExporter -> saveToPackedFile) cannot get
+            // the exclusive DB lock ("Unable to lock due to active transaction").
+            // Instead, flush changes with save() and pack the *saved* project
+            // storage via DomainFile.packFile, which does not need that lock.
+            if (outputPath == null || outputPath.isEmpty()) {
+                return errorResult("Output path required for format: gzf");
+            }
+            try {
+                TaskMonitor mon = new ConsoleTaskMonitor();
+                // flush any unsaved changes (e.g. the comments we just added) so the
+                // packed database reflects the current markup
+                if (currentProgram.isChanged()) {
+                    currentProgram.save("ghidra-cli export", mon);
+                }
+                // pack the saved database into a portable .gzf file
+                currentProgram.getDomainFile().packFile(new File(outputPath), mon);
+
+                JsonObject result = new JsonObject();
+                result.addProperty("status", "exported");
+                result.addProperty("format", "gzf");
+                result.addProperty("output", outputPath);
+                return result;
+            } catch (Exception e) {
+                return errorResult("Failed to export (gzf): " + e.getMessage());
+            }
         } else {
             // Generic path: dispatch to a built-in Ghidra Exporter resolved by name.
             // Resolving via the exporter registry (rather than a hardcoded class +
@@ -1577,7 +1655,6 @@ public class GhidraCliBridge extends GhidraScript {
                 classMap.put("cpp", "ghidra.app.util.exporter.CppExporter");
                 classMap.put("binary", "ghidra.app.util.exporter.BinaryExporter");
                 classMap.put("bin", "ghidra.app.util.exporter.BinaryExporter");
-                classMap.put("gzf", "ghidra.app.util.exporter.GzfExporter");
                 classMap.put("asm", "ghidra.app.util.exporter.AsciiExporter");
                 classMap.put("ascii", "ghidra.app.util.exporter.AsciiExporter");
                 classMap.put("hex", "ghidra.app.util.exporter.IntelHexExporter");
@@ -1606,7 +1683,26 @@ public class GhidraCliBridge extends GhidraScript {
                 }
 
                 TaskMonitor mon = new ConsoleTaskMonitor();
-                exportMethod.invoke(exporter, new File(outputPath), currentProgram, null, mon);
+                // Flush any unsaved changes (e.g. comments added over the bridge) so
+                // packed-database exporters like GZF, which pack the saved program
+                // database, capture the current state rather than the last save.
+                if (currentProgram.isChanged()) {
+                    currentProgram.save("ghidra-cli export", mon);
+                }
+
+                // Exporter.export returns a boolean success flag; capture it so a
+                // failed export surfaces as an error instead of a silent "success"
+                // with no file written.
+                Object exportRet = exportMethod.invoke(exporter, new File(outputPath), currentProgram, null, mon);
+                if (exportRet instanceof Boolean && !((Boolean) exportRet)) {
+                    String detail = "";
+                    try {
+                        java.lang.reflect.Method logMethod = exporterClass.getMethod("getMessageLog");
+                        Object log = logMethod.invoke(exporter);
+                        if (log != null) detail = " (" + log.toString().trim() + ")";
+                    } catch (Exception ignore) { /* diagnostics only */ }
+                    return errorResult("Exporter reported failure for format " + exportFormat + detail);
+                }
 
                 JsonObject result = new JsonObject();
                 result.addProperty("status", "exported");
@@ -2761,11 +2857,12 @@ public class GhidraCliBridge extends GhidraScript {
 
             DecompInterface decompiler = new DecompInterface();
             try {
-                decompiler.openProgram(currentProgram);
+                if (!decompiler.openProgram(currentProgram))
+                    return errorResult("Could not open program in decompiler for " + func.getName());
                 TaskMonitor mon = new ConsoleTaskMonitor();
-                DecompileResults results = decompiler.decompileFunction(func, 30, mon);
+                DecompileResults results = decompiler.decompileFunction(func, decompileTimeoutSecs(), mon);
                 if (!results.decompileCompleted())
-                    return errorResult("Decompilation failed for " + funcTarget);
+                    return errorResult(decompileFailureMessage(func, results));
 
                 ghidra.program.model.pcode.HighFunction highFunc = results.getHighFunction();
                 if (highFunc == null)
@@ -2924,7 +3021,10 @@ public class GhidraCliBridge extends GhidraScript {
 
         String addressStr = getArgString(args, "address");
         String text = getArgString(args, "text");
-        String commentTypeStr = getArgString(args, "comment_type");
+        // the Rust client sends the kind under "type"; accept "comment_type" too
+        // for backward compatibility, then default to EOL when neither is present
+        String commentTypeStr = getArgString(args, "type");
+        if (commentTypeStr == null) commentTypeStr = getArgString(args, "comment_type");
         if (commentTypeStr == null) commentTypeStr = "EOL";
 
         if (addressStr == null) return errorResult("Address required");
@@ -3288,14 +3388,16 @@ public class GhidraCliBridge extends GhidraScript {
 
             DecompInterface decompiler = new DecompInterface();
             try {
-                decompiler.openProgram(currentProgram);
+                if (!decompiler.openProgram(currentProgram))
+                    return errorResult("Could not open program in decompiler");
                 TaskMonitor mon = new ConsoleTaskMonitor();
 
-                DecompileResults res1 = decompiler.decompileFunction(func1, 30, mon);
-                DecompileResults res2 = decompiler.decompileFunction(func2, 30, mon);
+                int timeoutSecs = decompileTimeoutSecs();
+                DecompileResults res1 = decompiler.decompileFunction(func1, timeoutSecs, mon);
+                DecompileResults res2 = decompiler.decompileFunction(func2, timeoutSecs, mon);
 
-                if (!res1.decompileCompleted()) return errorResult("Failed to decompile " + func1Target);
-                if (!res2.decompileCompleted()) return errorResult("Failed to decompile " + func2Target);
+                if (!res1.decompileCompleted()) return errorResult(decompileFailureMessage(func1, res1));
+                if (!res2.decompileCompleted()) return errorResult(decompileFailureMessage(func2, res2));
 
                 String code1 = res1.getDecompiledFunction().getC();
                 String code2 = res2.getDecompiledFunction().getC();

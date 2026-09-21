@@ -52,12 +52,16 @@ wrappers over these.
 | `list_exports` | List exports. |
 | `memory_map` | Memory block layout. |
 | `read_memory` | Read bytes. |
-| (memory write / search) | Write/search memory. |
 | `symbol_list` | List symbols. |
 | `symbol_get` | Symbol details. |
 | `symbol_create` | Create symbol. |
 | `symbol_delete` | Delete symbol. |
 | `symbol_rename` | Rename symbol. |
+
+> **Note:** `memory write` and `memory search` are CLI subcommands with **no
+> bridge handler yet** — the bridge has no `write_memory`/`search_memory` case,
+> so they return an `Unknown command` error. See [Known
+> Limitations](./limitations.md).
 
 ## Cross-references & graphs
 

@@ -240,9 +240,12 @@ fn format_compact<T: Serialize>(data: &[T]) -> Result<String> {
                     parts.push(format!("({})", s));
                 }
                 if let Some(v) = value_str {
-                    // Truncate long strings
+                    // Truncate long strings. Truncate on a char boundary so a
+                    // multibyte UTF-8 value (common in binary-extracted strings)
+                    // does not panic with "byte index is not a char boundary".
                     if v.len() > 80 {
-                        parts.push(format!("\"{}...\"", &v[..77]));
+                        let truncated: String = v.chars().take(77).collect();
+                        parts.push(format!("\"{}...\"", truncated));
                     } else {
                         parts.push(format!("\"{}\"", v));
                     }

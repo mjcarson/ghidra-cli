@@ -155,13 +155,11 @@ impl AsyncBridgeClient {
         // read exactly one response line, honoring the optional read timeout
         let mut reader = BufReader::new(&mut stream);
         let mut response_line = String::new();
-        match read_timeout {
+        let n = match read_timeout {
             // bounded read: fail if the bridge is silent past the cap
             Some(timeout) => {
                 match tokio::time::timeout(timeout, reader.read_line(&mut response_line)).await {
-                    Ok(res) => {
-                        res?;
-                    }
+                    Ok(res) => res?,
                     Err(_) => anyhow::bail!(
                         "Timed out waiting for bridge response after {}s",
                         timeout.as_secs()
@@ -169,11 +167,17 @@ impl AsyncBridgeClient {
                 }
             }
             // unbounded read: block until the line arrives or the peer closes
-            None => {
-                reader.read_line(&mut response_line).await?;
-            }
-        }
+            None => reader.read_line(&mut response_line).await?,
+        };
         debug!("Received: {}", response_line.trim());
+
+        // A zero-byte read (or an empty line) means the peer closed the
+        // connection without responding — typically the bridge crashed
+        // mid-request. Surface a clear error instead of a confusing
+        // "EOF while parsing" from serde_json on an empty string.
+        if n == 0 || response_line.trim().is_empty() {
+            anyhow::bail!("bridge closed the connection without responding (it may have crashed)");
+        }
 
         // parse the envelope and map its status onto Ok/Err
         let response: BridgeResponse = serde_json::from_str(&response_line)?;

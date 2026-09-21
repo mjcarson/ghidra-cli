@@ -49,6 +49,11 @@ ghidra setup --force         # skip the Java prerequisite check
 3. Records the resolved install path in the config file.
 4. Verifies the install by locating `analyzeHeadless`.
 
+> **Tip:** `ghidra setup` resolves the release via the GitHub API. If you hit
+> the 60 requests/hour unauthenticated rate limit, set the `GITHUB_TOKEN`
+> environment variable; when present it is used to authenticate the GitHub
+> release lookups.
+
 ### Ghidra's on-disk layout
 
 A stock Ghidra release ships the headless launcher under **`support/`**, *not*

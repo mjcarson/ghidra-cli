@@ -57,6 +57,98 @@ fn test_comment_set_and_get() {
         .stdout(predicate::str::contains("test comment"));
 }
 
+/// Regression coverage for the behavior-gap fix: `comment set --comment-type`
+/// must be honored. The client sends the kind under the `type` key that the
+/// bridge's `handleCommentSet` reads first and maps via `resolveCommentType`,
+/// so a `PRE` comment must come back as a PRE comment — not silently fall back
+/// to EOL.
+#[test]
+#[serial]
+fn test_comment_set_pre_type_is_honored() {
+    require_ghidra!();
+    let harness = harness();
+
+    let addr = get_function_address(harness, TEST_PROJECT, TEST_PROGRAM, "main");
+    let marker = "pre-comment-type integration marker";
+
+    assert_cmd::cargo::cargo_bin_cmd!("ghidra")
+        .arg("comment")
+        .arg("set")
+        .arg(&addr)
+        .arg(marker)
+        .arg("--comment-type")
+        .arg("PRE")
+        .arg("--project")
+        .arg(TEST_PROJECT)
+        .arg("--program")
+        .arg(TEST_PROGRAM)
+        .assert()
+        .success();
+
+    // Read the comments back as JSON and confirm the marker is attached under a
+    // PRE comment kind (the bridge emits the kind under the `type` key).
+    let output = assert_cmd::cargo::cargo_bin_cmd!("ghidra")
+        .arg("comment")
+        .arg("get")
+        .arg(&addr)
+        .arg("--json")
+        .arg("--project")
+        .arg(TEST_PROJECT)
+        .arg("--program")
+        .arg(TEST_PROGRAM)
+        .output()
+        .expect("Failed to run comment get");
+
+    assert!(
+        output.status.success(),
+        "comment get should succeed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let value: serde_json::Value = serde_json::from_str(&stdout)
+        .unwrap_or_else(|e| panic!("parse comment get JSON: {}\n{}", e, stdout));
+
+    // `comment get` may render as a single object or (when piped/JSON-compact)
+    // as a one-element array wrapping that object. Normalize to the object.
+    let obj = match &value {
+        serde_json::Value::Array(arr) => arr
+            .first()
+            .unwrap_or_else(|| panic!("expected a non-empty result array, got: {}", stdout)),
+        other => other,
+    };
+
+    let comments = obj
+        .get("comments")
+        .and_then(|c| c.as_array())
+        .unwrap_or_else(|| panic!("expected a 'comments' array, got: {}", stdout));
+
+    let pre_matches = comments.iter().any(|c| {
+        c.get("type").and_then(|t| t.as_str()) == Some("PRE")
+            && c.get("text")
+                .and_then(|t| t.as_str())
+                .map(|t| t.contains(marker))
+                .unwrap_or(false)
+    });
+
+    assert!(
+        pre_matches,
+        "expected the marker under a PRE comment (not EOL). Comments: {}",
+        stdout
+    );
+
+    // Clean up so the shared program stays tidy for other tests.
+    let _ = assert_cmd::cargo::cargo_bin_cmd!("ghidra")
+        .arg("comment")
+        .arg("delete")
+        .arg(&addr)
+        .arg("--project")
+        .arg(TEST_PROJECT)
+        .arg("--program")
+        .arg(TEST_PROGRAM)
+        .output();
+}
+
 #[test]
 #[serial]
 fn test_comment_list() {

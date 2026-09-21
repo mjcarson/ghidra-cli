@@ -589,6 +589,12 @@ fn run_with_bridge(cli: Cli) -> anyhow::Result<()> {
         }
 
         _ => {
+            // Program the command targets (per-command `--program` or the global
+            // `--program`), if any. Computed once and reused for bridge start-mode
+            // selection and for switching the bridge's open program.
+            let requested =
+                extract_program_from_command(&cli.command).or_else(|| cli.program.clone());
+
             // For all bridge commands (including Analyze), ensure bridge is running
             let client = if let Some(port) = bridge::is_bridge_running(&project_path) {
                 let client = BridgeClient::new(port);
@@ -596,16 +602,7 @@ fn run_with_bridge(cli: Cli) -> anyhow::Result<()> {
                 client
             } else {
                 // Auto-start bridge - use specific program if available, otherwise project mode
-                let mode = if let Some(program) = extract_program_from_command(&cli.command)
-                    .or_else(|| cli.program.clone())
-                    .or_else(|| config.get_default_program())
-                {
-                    BridgeStartMode::Process {
-                        program_name: program,
-                    }
-                } else {
-                    BridgeStartMode::Project
-                };
+                let mode = bridge_start_mode(requested.clone(), &config);
 
                 if !cli.quiet {
                     eprintln!("Starting Ghidra bridge...");
@@ -618,18 +615,7 @@ fn run_with_bridge(cli: Cli) -> anyhow::Result<()> {
             };
 
             // Switch to requested program if it differs from the bridge's current program
-            if let Some(requested_program) =
-                extract_program_from_command(&cli.command).or_else(|| cli.program.clone())
-            {
-                if let Ok(info) = client.program_info() {
-                    let current = info.get("name").and_then(|n| n.as_str()).unwrap_or("");
-                    if current != requested_program {
-                        client.open_program(&requested_program)?;
-                    }
-                } else {
-                    client.open_program(&requested_program)?;
-                }
-            }
+            switch_program_if_needed(&client, requested.as_deref())?;
 
             match execute_via_bridge(&client, &cli.command, cli.quiet, config.default_limit) {
                 Ok(value) => value,
@@ -643,32 +629,12 @@ fn run_with_bridge(cli: Cli) -> anyhow::Result<()> {
                     // Running bridge may be from an older script; force restart to load
                     // the embedded bridge matching this CLI version.
                     let _ = bridge::stop_bridge(&project_path);
-                    let mode = if let Some(program) = extract_program_from_command(&cli.command)
-                        .or_else(|| cli.program.clone())
-                        .or_else(|| config.get_default_program())
-                    {
-                        BridgeStartMode::Process {
-                            program_name: program,
-                        }
-                    } else {
-                        BridgeStartMode::Project
-                    };
+                    let mode = bridge_start_mode(requested.clone(), &config);
                     let port =
                         bridge::ensure_bridge_running(&project_path, &ghidra_install_dir, mode)?;
                     let retry_client = BridgeClient::new(port);
 
-                    if let Some(requested_program) =
-                        extract_program_from_command(&cli.command).or_else(|| cli.program.clone())
-                    {
-                        if let Ok(info) = retry_client.program_info() {
-                            let current = info.get("name").and_then(|n| n.as_str()).unwrap_or("");
-                            if current != requested_program {
-                                retry_client.open_program(&requested_program)?;
-                            }
-                        } else {
-                            retry_client.open_program(&requested_program)?;
-                        }
-                    }
+                    switch_program_if_needed(&retry_client, requested.as_deref())?;
 
                     execute_via_bridge(
                         &retry_client,
@@ -709,19 +675,14 @@ fn run_with_bridge(cli: Cli) -> anyhow::Result<()> {
         .ok()
         .flatten();
 
-    let format = if let Some(fmt) = explicit_format {
-        fmt
-    } else if cli.pretty {
-        OutputFormat::Json
-    } else if cli.json || opts.as_ref().is_some_and(|o| o.json) {
-        OutputFormat::JsonCompact
-    } else if let Some(fmt) = env_format_preference() {
-        fmt
-    } else if let Some(fmt) = config_format_preference(&config) {
-        fmt
-    } else {
-        auto_detect_format(std::io::stdout().is_terminal())
-    };
+    let format = resolve_output_format(
+        explicit_format,
+        cli.pretty,
+        cli.json || opts.as_ref().is_some_and(|o| o.json),
+        env_format_preference(),
+        config_format_preference(&config),
+        std::io::stdout().is_terminal(),
+    );
 
     // Unwrap bridge response envelopes before formatting
     let values = unwrap_bridge_response(result);
@@ -1152,7 +1113,7 @@ fn execute_via_bridge(
             use cli::PatchCommands;
             match cmd {
                 PatchCommands::Bytes(args) => client.patch_bytes(&args.address, &args.hex),
-                PatchCommands::Nop(args) => client.patch_nop(&args.address),
+                PatchCommands::Nop(args) => client.patch_nop(&args.address, args.count),
                 PatchCommands::Export(args) => client.patch_export(&args.output),
             }
         }
@@ -1320,6 +1281,16 @@ fn handle_bridge_status(
                     println!("  Programs: {}", count);
                 }
             }
+        }
+        BridgeStatus::Unresponsive { port, pid } => {
+            println!("Bridge is running but not responding (it may be busy):");
+            println!("  PID: {}", pid);
+            println!("  Port: {}", port);
+            println!("  Project: {}", project_path.display());
+            println!(
+                "  The process is alive but did not answer a ping. If it is running a \
+                 long operation this is expected; otherwise try `ghidra bridge stop`."
+            );
         }
         BridgeStatus::Stopped => {
             println!("No bridge running for project: {}", project_path.display());
@@ -1870,6 +1841,34 @@ fn config_format_preference(config: &Config) -> Option<OutputFormat> {
     parse_format_preference(raw)
 }
 
+/// Resolve the effective output format from the precedence chain, highest to
+/// lowest: explicit `-o/--format` > `--pretty` > `--json` > `GHIDRA_CLI_FORMAT`
+/// env > config `default_output_format` > TTY auto-detect.
+///
+/// Kept as a pure function (no I/O) so the ordering is unit-testable.
+fn resolve_output_format(
+    explicit: Option<OutputFormat>,
+    pretty: bool,
+    json: bool,
+    env_pref: Option<OutputFormat>,
+    config_pref: Option<OutputFormat>,
+    stdout_is_tty: bool,
+) -> OutputFormat {
+    if let Some(fmt) = explicit {
+        fmt
+    } else if pretty {
+        OutputFormat::Json
+    } else if json {
+        OutputFormat::JsonCompact
+    } else if let Some(fmt) = env_pref {
+        fmt
+    } else if let Some(fmt) = config_pref {
+        fmt
+    } else {
+        auto_detect_format(stdout_is_tty)
+    }
+}
+
 /// Parse a preference string into an [`OutputFormat`], treating empty and
 /// `"auto"` as "no preference" (`None`). Unknown values also yield `None` so a
 /// stray preference never hard-fails a command that would otherwise succeed.
@@ -1885,6 +1884,36 @@ fn parse_format_preference(raw: &str) -> Option<OutputFormat> {
 fn verify_bridge(client: &BridgeClient) -> anyhow::Result<()> {
     if !client.ping()? {
         anyhow::bail!("Bridge not responding to ping");
+    }
+    Ok(())
+}
+
+/// Choose the bridge start mode for a (possibly command-specified) program.
+///
+/// Prefers the explicitly `requested` program, then the config default; falls
+/// back to `Project` mode when neither is set.
+fn bridge_start_mode(requested: Option<String>, config: &Config) -> BridgeStartMode {
+    match requested.or_else(|| config.get_default_program()) {
+        Some(program_name) => BridgeStartMode::Process { program_name },
+        None => BridgeStartMode::Project,
+    }
+}
+
+/// Switch the bridge's open program to `requested` if it differs from the
+/// program the bridge currently has open. A no-op when `requested` is `None`.
+/// If the bridge can't report its current program, the switch is attempted
+/// unconditionally.
+fn switch_program_if_needed(client: &BridgeClient, requested: Option<&str>) -> anyhow::Result<()> {
+    let Some(requested_program) = requested else {
+        return Ok(());
+    };
+    if let Ok(info) = client.program_info() {
+        let current = info.get("name").and_then(|n| n.as_str()).unwrap_or("");
+        if current != requested_program {
+            client.open_program(requested_program)?;
+        }
+    } else {
+        client.open_program(requested_program)?;
     }
     Ok(())
 }
@@ -1969,6 +1998,88 @@ mod tests {
         assert_eq!(
             config_format_preference(&config),
             Some(OutputFormat::Compact)
+        );
+    }
+
+    /// Serialize env-var mutation across tests that touch `GHIDRA_CLI_FORMAT`
+    /// so they don't observe each other's writes (tests run in parallel).
+    static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    #[test]
+    fn env_format_preference_reads_env() {
+        let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let saved = std::env::var("GHIDRA_CLI_FORMAT").ok();
+
+        std::env::remove_var("GHIDRA_CLI_FORMAT");
+        assert!(env_format_preference().is_none(), "unset => no preference");
+
+        std::env::set_var("GHIDRA_CLI_FORMAT", "auto");
+        assert!(env_format_preference().is_none(), "auto => no preference");
+
+        std::env::set_var("GHIDRA_CLI_FORMAT", "compact");
+        assert_eq!(env_format_preference(), Some(OutputFormat::Compact));
+
+        // restore
+        match saved {
+            Some(v) => std::env::set_var("GHIDRA_CLI_FORMAT", v),
+            None => std::env::remove_var("GHIDRA_CLI_FORMAT"),
+        }
+    }
+
+    #[test]
+    fn resolve_output_format_precedence() {
+        // explicit -o wins over everything (even env).
+        assert_eq!(
+            resolve_output_format(
+                Some(OutputFormat::Table),
+                true,
+                true,
+                Some(OutputFormat::Json),
+                Some(OutputFormat::Csv),
+                false,
+            ),
+            OutputFormat::Table,
+        );
+
+        // --pretty beats --json and lower.
+        assert_eq!(
+            resolve_output_format(None, true, true, Some(OutputFormat::Csv), None, false),
+            OutputFormat::Json,
+        );
+
+        // --json beats env/config.
+        assert_eq!(
+            resolve_output_format(None, false, true, Some(OutputFormat::Table), None, false),
+            OutputFormat::JsonCompact,
+        );
+
+        // env wins over a config default.
+        assert_eq!(
+            resolve_output_format(
+                None,
+                false,
+                false,
+                Some(OutputFormat::Compact),
+                Some(OutputFormat::Csv),
+                false,
+            ),
+            OutputFormat::Compact,
+        );
+
+        // config wins over auto-detect.
+        assert_eq!(
+            resolve_output_format(None, false, false, None, Some(OutputFormat::Csv), false),
+            OutputFormat::Csv,
+        );
+
+        // nothing set => auto-detect (pipe => JsonCompact, TTY => Compact).
+        assert_eq!(
+            resolve_output_format(None, false, false, None, None, false),
+            auto_detect_format(false),
+        );
+        assert_eq!(
+            resolve_output_format(None, false, false, None, None, true),
+            auto_detect_format(true),
         );
     }
 }

@@ -3496,17 +3496,31 @@ public class GhidraCliBridge extends GhidraScript {
         String addressStr = getArgString(args, "address");
         if (addressStr == null) return errorResult("Address required");
 
+        // `count` (optional) NOPs a range of that many consecutive instructions
+        // starting at `address`. Absent/<=0 means a single instruction.
+        int count = getArgInt(args, "count", 1);
+        if (count <= 0) count = 1;
+
         try {
             Address addr = currentProgram.getAddressFactory().getAddress(addressStr);
             if (addr == null) return errorResult("Invalid address: " + addressStr);
 
             Listing listing = currentProgram.getListing();
-            Instruction instruction = listing.getInstructionAt(addr);
-            if (instruction == null) {
-                return errorResult("No instruction at address: " + addressStr);
+
+            // Walk `count` consecutive instructions to compute the total byte
+            // span to NOP. Bail if any address in the range is not an instruction.
+            int totalLength = 0;
+            Address cursor = addr;
+            for (int i = 0; i < count; i++) {
+                Instruction instruction = listing.getInstructionAt(cursor);
+                if (instruction == null) {
+                    return errorResult("No instruction at address: " + cursor.toString());
+                }
+                int len = instruction.getLength();
+                totalLength += len;
+                cursor = cursor.add(len);
             }
 
-            int instrLength = instruction.getLength();
             String processor = currentProgram.getLanguage().getProcessor().toString();
 
             byte nopByte;
@@ -3516,14 +3530,14 @@ public class GhidraCliBridge extends GhidraScript {
                 nopByte = (byte) 0x00;
             }
 
-            byte[] nopBytes = new byte[instrLength];
+            byte[] nopBytes = new byte[totalLength];
             Arrays.fill(nopBytes, nopByte);
 
             Memory memory = currentProgram.getMemory();
             int txId = currentProgram.startTransaction("NOP instruction");
             try {
-                // Clear the existing instruction before writing NOP bytes
-                listing.clearCodeUnits(addr, addr.add(instrLength - 1), false);
+                // Clear the existing instructions before writing NOP bytes
+                listing.clearCodeUnits(addr, addr.add(totalLength - 1), false);
                 memory.setBytes(addr, nopBytes);
                 currentProgram.endTransaction(txId, true);
             } catch (Exception e) {
@@ -3534,7 +3548,8 @@ public class GhidraCliBridge extends GhidraScript {
             JsonObject result = new JsonObject();
             result.addProperty("status", "nopped");
             result.addProperty("address", addr.toString());
-            result.addProperty("bytes", instrLength);
+            result.addProperty("bytes", totalLength);
+            result.addProperty("instructions", count);
             return result;
         } catch (Exception e) {
             return errorResult("Failed to NOP instruction: " + e.getMessage());

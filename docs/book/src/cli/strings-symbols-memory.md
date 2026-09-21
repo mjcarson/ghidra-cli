@@ -39,11 +39,17 @@ The `memory` group (alias `mem`):
 ```bash
 ghidra memory map                       # memory block layout
 ghidra memory read  <address> <size>    # read bytes
-ghidra memory write <address> <bytes>   # write bytes (hex)
-ghidra memory search <pattern>          # search memory
+ghidra memory write <address> <bytes>   # write bytes (hex)  — NOT YET IMPLEMENTED
+ghidra memory search <pattern>          # search memory      — NOT YET IMPLEMENTED
 ```
 
 `memory map` returns blocks with name, start/end, size, permissions, and
 initialized/loaded flags (see the [Data Models](../library/models.md)
-`MemoryBlock`). `memory write` modifies program memory in the warm bridge; to
-persist changes to a file, see patch export in [Search & Patch](./search-patch.md).
+`MemoryBlock`).
+
+> **Caveat:** `memory write` and `memory search` are accepted by the CLI (and
+> the `Memory::write`/`Memory::search` facade methods) but the bridge implements
+> **no `write_memory`/`search_memory` handler**, so they currently return an
+> `Unknown command` error. To persist byte changes to a file today, use `patch
+> bytes` and patch export in [Search & Patch](./search-patch.md). See [Known
+> Limitations](../reference/limitations.md).

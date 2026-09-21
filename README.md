@@ -31,7 +31,7 @@ after that reuses the warm Ghidra instance and returns in well under a second.
 - **Cross-references & call graphs** — trace references to/from addresses and walk caller/callee graphs
 - **Search** — find strings, byte patterns, functions, calls, crypto constants, and other interesting patterns
 - **Binary patching** — patch bytes, NOP instructions, and export a patched binary
-- **Symbols, comments, memory** — manage symbols, annotate with comments, read/write/search memory
+- **Symbols, comments, memory** — manage symbols, annotate with comments, read memory (write/search planned)
 - **Scripting & batch** — run Ghidra Java/Python scripts (inline or from a file) and execute batches of CLI commands
 - **Flexible output** — human-readable, compact/pretty JSON, CSV/TSV, table, and more
 - **Powerful filtering** — expression-based filters (e.g. `size > 100 AND name ~ 'main'`)
@@ -318,8 +318,8 @@ ghidra comment delete ADDRESS [QUERY_OPTS]
 ```bash
 ghidra memory map [QUERY_OPTS]             # alias: mem; memory map / blocks
 ghidra memory read ADDRESS SIZE [QUERY_OPTS]
-ghidra memory write ADDRESS BYTES [--project P] [--program PROG]
-ghidra memory search PATTERN [QUERY_OPTS]
+ghidra memory write ADDRESS BYTES [--project P] [--program PROG]   # not yet implemented by the bridge
+ghidra memory search PATTERN [QUERY_OPTS]                          # not yet implemented by the bridge
 ```
 
 ### Search / Find
@@ -538,6 +538,8 @@ ghidra function list --count                         # just the count
 | `GHIDRA_CLI_JAVA_HOME` | JDK home for Ghidra (set by the `--java-home` flag) |
 | `GHIDRA_CLI_DECOMPILE_TIMEOUT` | Per-function decompiler timeout in seconds (default `30`). Raise it for large/obfuscated functions; non-positive or unparseable values fall back to `30`. |
 | `GHIDRA_CLI_OP_TIMEOUT` | CLI-side socket read ceiling in seconds for long operations (import/analyze). Unset or `0` means block until the bridge responds. |
+| `GHIDRA_CLI_LAUNCH_TIMEOUT` | Bounded cap (seconds) for bridge launch readiness (default `180`). Overrides the config value. |
+| `GITHUB_TOKEN` | When set, authenticates GitHub release lookups during `ghidra setup` to avoid the 60 req/hour unauthenticated rate limit. |
 
 Decompilation can legitimately fail (a timeout, or the decompiler process dying); when it
 does, the bridge returns a descriptive message rather than silently producing garbage.

@@ -11,6 +11,11 @@ exists.
   forwarded to the bridge; `patch nop` operates on a single address
   (`execute_via_bridge` calls `client.patch_nop(&address)` with no count). NOPing
   a range currently requires multiple invocations.
+- **`memory write` / `memory search`** — the CLI subcommands and the
+  `Memory::write`/`Memory::search` facade methods exist, but the bridge
+  implements no `write_memory`/`search_memory` handler, so they currently return
+  an `Unknown command` error. Only `memory map` and `memory read` reach a real
+  bridge handler.
 - **`comment set --comment-type`** — a client/bridge key mismatch can cause the
   comment type to fall back to `EOL` rather than the requested category. Verify
   the applied type after setting.

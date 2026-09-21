@@ -92,6 +92,77 @@ fn test_patch_nop_success() {
     );
 }
 
+/// Test NOP-ing a range of instructions via `patch nop --count`.
+///
+/// Regression coverage for the behavior-gap fix: `--count` must be forwarded to
+/// the bridge so it NOPs `count` consecutive instructions (the whole byte span),
+/// rather than being silently dropped and NOP-ing only the single instruction
+/// at the address. When it succeeds, the bridge reports how many bytes and
+/// instructions were patched; NOP-ing multiple instructions must therefore
+/// affect at least as many bytes as a single-instruction NOP.
+#[test]
+#[serial]
+fn test_patch_nop_count_range() {
+    require_ghidra!();
+    let harness = harness();
+
+    let main_addr = get_function_address(harness, TEST_PROJECT, TEST_PROGRAM, "main");
+
+    // `patch nop` has no `--format` flag; when stdout is not a TTY (as under
+    // the test harness) output auto-detects to compact JSON, so the reported
+    // byte/instruction counts are machine-parseable.
+    let result = ghidra(harness)
+        .arg("patch")
+        .arg("nop")
+        .arg(&main_addr)
+        .arg("--count")
+        .arg("3")
+        .arg("--program")
+        .arg(TEST_PROGRAM)
+        .run();
+
+    // As with the single-instruction NOP, patching code addresses may conflict
+    // with existing instructions or leave no valid instruction at the entry
+    // (shared, serially-mutated program). Accept those graceful outcomes.
+    if result.exit_code == 0 {
+        // On success the range NOP should touch multiple instructions/bytes.
+        // The response reports counts under keys like "instructions" / "bytes";
+        // assert the range was honored when those fields are present. The `bytes`
+        // count must exceed a single-byte patch since 3 instructions were NOPed.
+        if let Some(value) = result.try_json::<serde_json::Value>() {
+            // The CLI may wrap the payload in a one-element array on the
+            // JSON-compact path; normalize to the inner object.
+            let obj = match &value {
+                serde_json::Value::Array(arr) => arr.first().cloned().unwrap_or(value.clone()),
+                _ => value.clone(),
+            };
+            if let Some(instrs) = obj.get("instructions").and_then(|v| v.as_u64()) {
+                assert_eq!(
+                    instrs, 3,
+                    "range NOP with --count 3 should report 3 patched instructions, got {}: {}",
+                    instrs, result.stdout
+                );
+            }
+            if let Some(bytes) = obj.get("bytes").and_then(|v| v.as_u64()) {
+                assert!(
+                    bytes >= 3,
+                    "NOP-ing 3 instructions should touch at least 3 bytes, got {}: {}",
+                    bytes,
+                    result.stdout
+                );
+            }
+        }
+    } else {
+        assert!(
+            result.stderr.contains("conflict")
+                || result.stderr.contains("Memory change")
+                || result.stderr.contains("No instruction at address"),
+            "Expected success or instruction conflict, got: stderr={}",
+            result.stderr
+        );
+    }
+}
+
 /// Test exporting patched binary.
 #[test]
 #[serial]

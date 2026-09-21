@@ -127,7 +127,11 @@ impl Functions {
         extract_list(value, "instructions")
     }
 
-    /// Find the calls made from within the given function (raw payload).
+    /// Find the call sites that call the given function (its callers) — raw payload.
+    ///
+    /// The `find_calls` handler iterates the references *to* the function's
+    /// entry point filtered by `isCall()`, so this returns the callers of the
+    /// target, not the calls the target makes outward.
     ///
     /// # Arguments
     ///

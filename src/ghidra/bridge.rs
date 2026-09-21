@@ -470,11 +470,13 @@ pub fn start_bridge(
     // The bridge binds its ServerSocket inside run(), so as a preScript it comes
     // up as early as possible — decoupling a bounded launch from unbounded
     // analysis. (`-noanalysis` skips the analysis phase anyway.)
+    // Pass paths as OsStr directly (Command::arg accepts AsRef<OsStr>) so a
+    // non-UTF-8 data/config directory does not panic via to_str().unwrap().
     cmd.arg("-scriptPath")
-        .arg(scripts_dir.to_str().unwrap())
+        .arg(&scripts_dir)
         .arg("-preScript")
         .arg("GhidraCliBridge.java")
-        .arg(port_file.to_str().unwrap());
+        .arg(&port_file);
 
     apply_java_home(&mut cmd, ghidra_install_dir);
 
@@ -829,8 +831,18 @@ pub fn bridge_status(project_path: &Path) -> Result<BridgeStatus> {
             if client.ping().unwrap_or(false) {
                 return Ok(BridgeStatus::Running { port, pid });
             }
+            // Process is alive but did not answer the ping. This is expected
+            // when the bridge is busy in a long, single-threaded operation
+            // (e.g. an unbounded `analyze`) and cannot service the ping within
+            // the client timeout. Do NOT clean up the discovery files here:
+            // `status` must stay read-only, and deleting the port/PID files of
+            // a still-running JVM would make the live bridge undiscoverable
+            // (subsequent commands would start a second bridge and hit
+            // Ghidra's exclusive project lock).
+            return Ok(BridgeStatus::Unresponsive { port, pid });
         }
-        // Stale files
+        // The recorded process is gone — the port/PID files are stale. Safe to
+        // remove them so future commands don't try to reach a dead bridge.
         cleanup_stale_files(project_path).ok();
     }
 
@@ -850,7 +862,17 @@ fn write_pid_file(project_path: &Path, pid: u32) -> Result<()> {
 /// Bridge status
 #[derive(Debug)]
 pub enum BridgeStatus {
-    Running { port: u16, pid: u32 },
+    Running {
+        port: u16,
+        pid: u32,
+    },
+    /// The bridge process is alive but did not answer a ping within the client
+    /// timeout — typically because it is busy in a long, single-threaded
+    /// operation. Discovery files are left intact.
+    Unresponsive {
+        port: u16,
+        pid: u32,
+    },
     Stopped,
 }
 
@@ -1044,6 +1066,48 @@ mod tests {
             !is_pid_alive(grandchild),
             "grandchild {} should be dead after kill_process_tree",
             grandchild
+        );
+    }
+
+    /// Stock Ghidra releases ship the headless launcher under `support/`, not
+    /// `bin/`. Assert the resolver keys off `support/` so a future refactor can't
+    /// silently regress the path back to `bin/`.
+    #[test]
+    fn find_headless_script_resolves_support_layout() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let support = dir.path().join("support");
+        std::fs::create_dir_all(&support).expect("mkdir support");
+
+        #[cfg(unix)]
+        let script_name = "analyzeHeadless";
+        #[cfg(windows)]
+        let script_name = "analyzeHeadless.bat";
+
+        let script = support.join(script_name);
+        std::fs::write(&script, "#!/bin/sh\n").expect("write script");
+
+        let found = find_headless_script(dir.path()).expect("should resolve support layout");
+        assert_eq!(found, script);
+    }
+
+    /// A `bin/` layout (the old, wrong assumption) must NOT resolve — the
+    /// launcher only lives under `support/` in a real release.
+    #[test]
+    fn find_headless_script_errors_on_bin_only_layout() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let bin = dir.path().join("bin");
+        std::fs::create_dir_all(&bin).expect("mkdir bin");
+
+        #[cfg(unix)]
+        let script_name = "analyzeHeadless";
+        #[cfg(windows)]
+        let script_name = "analyzeHeadless.bat";
+
+        std::fs::write(bin.join(script_name), "#!/bin/sh\n").expect("write script");
+
+        assert!(
+            find_headless_script(dir.path()).is_err(),
+            "a bin/-only layout must not resolve"
         );
     }
 }

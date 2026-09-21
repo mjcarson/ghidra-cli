@@ -37,22 +37,32 @@ impl GhidraClient {
         self.project_dir.join(project_name)
     }
 
+    /// Whether a Ghidra project already exists on disk for `project_name`.
+    ///
+    /// analyzeHeadless materializes projects as siblings under the project
+    /// directory: `<project_dir>/<name>.gpr` (project file) and
+    /// `<project_dir>/<name>.rep` (project directory). Either artifact marks an
+    /// existing project. This mirrors `main.rs::project_exists`; checking for a
+    /// `<name>/<name>.rep` child would never match a real project.
     pub fn project_exists(&self, project_name: &str) -> bool {
-        let project_path = self.get_project_path(project_name);
-        project_path.exists() && project_path.join(format!("{}.rep", project_name)).exists()
+        self.project_dir
+            .join(format!("{}.gpr", project_name))
+            .exists()
+            || self
+                .project_dir
+                .join(format!("{}.rep", project_name))
+                .exists()
     }
 
     pub fn create_project(&self, project_name: &str) -> Result<()> {
-        let project_path = self.get_project_path(project_name);
-
         if self.project_exists(project_name) {
             return Ok(());
         }
 
-        // Ghidra creates the project automatically when you import or process a file
-        // Just create the directory structure
-        std::fs::create_dir_all(&project_path)?;
-
+        // Ghidra creates the project automatically when a file is imported or
+        // processed, so nothing needs to be created up front. Creating a
+        // `<project_dir>/<name>` directory here would leave behind a spurious
+        // empty dir that the Delete handler has to treat as a legacy dir.
         Ok(())
     }
 

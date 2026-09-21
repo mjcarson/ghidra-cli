@@ -97,9 +97,17 @@ impl BridgeClient {
 
         let mut reader = BufReader::new(&stream);
         let mut response_line = String::new();
-        reader.read_line(&mut response_line)?;
+        let n = reader.read_line(&mut response_line)?;
 
         debug!("Received: {}", response_line.trim());
+
+        // A zero-byte read (or an empty line) means the peer closed the
+        // connection without responding — typically the bridge crashed
+        // mid-request. Surface a clear error instead of a confusing
+        // "EOF while parsing" from serde_json on an empty string.
+        if n == 0 || response_line.trim().is_empty() {
+            anyhow::bail!("bridge closed the connection without responding (it may have crashed)");
+        }
 
         let response: BridgeResponse = serde_json::from_str(&response_line)?;
 
@@ -326,11 +334,7 @@ impl BridgeClient {
     ) -> Result<serde_json::Value> {
         self.send_command(
             "comment_set",
-            Some(json!({
-                "address": address,
-                "text": text,
-                "type": comment_type,
-            })),
+            Some(comment_set_args(address, text, comment_type)),
         )
     }
 
@@ -402,8 +406,11 @@ impl BridgeClient {
         self.send_command("patch_bytes", Some(json!({"address": address, "hex": hex})))
     }
 
-    pub fn patch_nop(&self, address: &str) -> Result<serde_json::Value> {
-        self.send_command("patch_nop", Some(json!({"address": address})))
+    /// NOP the instruction at `address`. When `count` is `Some(n)`, NOP `n`
+    /// consecutive instructions starting at `address` (a range); `None` NOPs the
+    /// single instruction at `address`.
+    pub fn patch_nop(&self, address: &str, count: Option<usize>) -> Result<serde_json::Value> {
+        self.send_command("patch_nop", Some(patch_nop_args(address, count)))
     }
 
     pub fn patch_export(&self, output: &str) -> Result<serde_json::Value> {
@@ -457,5 +464,64 @@ impl BridgeClient {
             "program_export",
             Some(json!({"format": format, "output": output})),
         )
+    }
+}
+
+/// Build the `patch_nop` request args. Always includes `address`; includes
+/// `count` only when the caller requested a range so a single-instruction NOP
+/// keeps the same wire shape as before.
+fn patch_nop_args(address: &str, count: Option<usize>) -> serde_json::Value {
+    match count {
+        Some(n) => json!({"address": address, "count": n}),
+        None => json!({"address": address}),
+    }
+}
+
+/// Build the `comment_set` request args. The comment kind is sent under the
+/// `type` key — the key the bridge's `handleCommentSet` reads first and maps via
+/// `resolveCommentType` — so a requested category (PRE/POST/PLATE) is honored
+/// rather than silently falling back to EOL.
+fn comment_set_args(address: &str, text: &str, comment_type: Option<&str>) -> serde_json::Value {
+    json!({
+        "address": address,
+        "text": text,
+        "type": comment_type,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn patch_nop_args_omits_count_when_none() {
+        let args = patch_nop_args("0x401000", None);
+        assert_eq!(args, json!({"address": "0x401000"}));
+        assert!(args.get("count").is_none());
+    }
+
+    #[test]
+    fn patch_nop_args_forwards_count_range() {
+        let args = patch_nop_args("0x401000", Some(3));
+        assert_eq!(args, json!({"address": "0x401000", "count": 3}));
+    }
+
+    #[test]
+    fn comment_set_args_sends_type_key() {
+        // The bridge reads the comment kind from the "type" key; sending it under
+        // any other key would make the bridge fall back to EOL.
+        let args = comment_set_args("0x401000", "hello", Some("PRE"));
+        assert_eq!(args.get("type").and_then(|v| v.as_str()), Some("PRE"));
+        assert_eq!(
+            args.get("address").and_then(|v| v.as_str()),
+            Some("0x401000")
+        );
+        assert_eq!(args.get("text").and_then(|v| v.as_str()), Some("hello"));
+    }
+
+    #[test]
+    fn comment_set_args_type_null_when_unspecified() {
+        let args = comment_set_args("0x401000", "hello", None);
+        assert!(args.get("type").map(|v| v.is_null()).unwrap_or(false));
     }
 }

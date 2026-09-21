@@ -187,6 +187,66 @@ fn test_function_list_filter() {
     );
 }
 
+/// Regression coverage for the case-sensitive regex filter fix.
+///
+/// `evaluate_string_op` now runs the `=~` (regex) operator against the ORIGINAL
+/// (non-lowercased) field text, so a pattern containing an uppercase character
+/// class still matches. Before the fix the haystack was folded to lowercase
+/// while the pattern was left verbatim, so a case-sensitive pattern like
+/// `[a-z]+` behaved inconsistently and `[A-Za-z_]` anchors could never match
+/// against the lowercased text as intended.
+///
+/// The fixture function names are lowercase (e.g. `main`, `factorial`), so a
+/// case-sensitive lowercase-only regex must match them, and an uppercase-only
+/// pattern must NOT.
+#[test]
+#[serial]
+fn test_function_list_regex_filter_case_sensitive() {
+    require_ghidra!();
+    let harness = harness();
+
+    // Lowercase-anchored regex should match the lowercase fixture names.
+    let matching = ghidra(harness)
+        .arg("function")
+        .arg("list")
+        .with_project(TEST_PROJECT, TEST_PROGRAM)
+        .json_format()
+        .arg("--filter")
+        .arg("name =~ \"^[a-z_]+$\"")
+        .run();
+    matching.assert_success();
+    let matched: Vec<Function> = matching.json();
+    assert!(
+        !matched.is_empty(),
+        "case-sensitive lowercase regex should match lowercase fixture names"
+    );
+    assert!(
+        matched
+            .iter()
+            .all(|f| f.name.chars().all(|c| c.is_ascii_lowercase() || c == '_')),
+        "every matched name should be all-lowercase per the regex. Got: {:?}",
+        matched.iter().map(|f| &f.name).collect::<Vec<_>>()
+    );
+
+    // An uppercase-only regex must NOT match the lowercase fixture names — this
+    // is what regressed when the haystack was lowercased before matching.
+    let non_matching = ghidra(harness)
+        .arg("function")
+        .arg("list")
+        .with_project(TEST_PROJECT, TEST_PROGRAM)
+        .json_format()
+        .arg("--filter")
+        .arg("name =~ \"^[A-Z]+$\"")
+        .run();
+    non_matching.assert_success();
+    let none: Vec<Function> = non_matching.json();
+    assert!(
+        none.is_empty(),
+        "uppercase-only regex must not match lowercase fixture names. Got: {:?}",
+        none.iter().map(|f| &f.name).collect::<Vec<_>>()
+    );
+}
+
 // ============================================================================
 // Strings List Tests
 // ============================================================================

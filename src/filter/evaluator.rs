@@ -93,23 +93,29 @@ fn evaluate_string_op(field: &str, op: StringOp, value: &str, data: &JsonValue) 
         return Ok(false);
     }
 
-    let field_str = match field_value.unwrap() {
-        JsonValue::String(s) => s.to_lowercase(),
+    // Keep the original (non-lowercased) field text. The case-insensitive
+    // string ops (contains/startswith/endswith) fold both sides to lowercase,
+    // but Regex must run against the original text so a pattern containing
+    // uppercase can still match — folding the haystack to lowercase while
+    // leaving the pattern verbatim would make such patterns never match.
+    let field_raw = match field_value.unwrap() {
+        JsonValue::String(s) => s.clone(),
         JsonValue::Number(n) => n.to_string(),
         JsonValue::Bool(b) => b.to_string(),
         _ => return Ok(false),
     };
+    let field_lower = field_raw.to_lowercase();
 
     let value_lower = value.to_lowercase();
 
     Ok(match op {
-        StringOp::Contains => field_str.contains(&value_lower),
-        StringOp::StartsWith => field_str.starts_with(&value_lower),
-        StringOp::EndsWith => field_str.ends_with(&value_lower),
+        StringOp::Contains => field_lower.contains(&value_lower),
+        StringOp::StartsWith => field_lower.starts_with(&value_lower),
+        StringOp::EndsWith => field_lower.ends_with(&value_lower),
         StringOp::Regex => {
             let re = Regex::new(value)
                 .map_err(|e| GhidraError::InvalidFilter(format!("Invalid regex: {}", e)))?;
-            re.is_match(&field_str)
+            re.is_match(&field_raw)
         }
     })
 }

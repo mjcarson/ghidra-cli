@@ -51,13 +51,16 @@ impl Patch {
     /// # Arguments
     ///
     /// * `address` - The address to NOP
+    /// * `count` - Number of consecutive instructions to NOP (a range).
+    ///   `None` NOPs the single instruction at `address`.
     #[instrument(name = "Patch::nop", skip_all, err(Debug))]
-    pub async fn nop(&self, address: &str) -> Result<PatchResult> {
+    pub async fn nop(&self, address: &str, count: Option<usize>) -> Result<PatchResult> {
         // apply the NOP patch and decode the result
-        let value = self
-            .inner
-            .send("patch_nop", Some(json!({"address": address})))
-            .await?;
+        let args = match count {
+            Some(n) => json!({"address": address, "count": n}),
+            None => json!({"address": address}),
+        };
+        let value = self.inner.send("patch_nop", Some(args)).await?;
         extract_obj(value)
     }
 

@@ -201,6 +201,7 @@ impl Config {
     pub fn get_default_program(&self) -> Option<String> {
         std::env::var("GHIDRA_DEFAULT_PROGRAM")
             .ok()
+            .filter(|s| !s.is_empty())
             .or_else(|| self.default_program.clone())
     }
 

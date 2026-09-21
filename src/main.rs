@@ -687,7 +687,19 @@ fn run_with_bridge(cli: Cli) -> anyhow::Result<()> {
         check_dotnet_decompile_warning(&cli.command, &result);
     }
 
-    // Determine output format: explicit -o flag > --json/--pretty > TTY detection
+    // Determine output format. Precedence, highest to lowest:
+    //   1. `-o/--format <fmt>`          explicit, per-command
+    //   2. `--pretty`                   pretty JSON shortcut
+    //   3. `--json` / per-command json  compact JSON shortcut
+    //   4. `GHIDRA_CLI_FORMAT` env       session preference (agents set once)
+    //   5. config `default_output_format` persistent preference
+    //   6. auto-detect                   TTY -> Compact, pipe -> JsonCompact
+    //
+    // Levels 4-5 let a non-TTY consumer that is NOT a shell pipeline — most
+    // importantly an LLM agent — request compact human-readable output without
+    // repeating `-o compact` on every invocation, while shell/`jq` pipelines
+    // keep the JSON default from the auto-detect fallback. A value of "auto"
+    // (or empty) at levels 4-5 means "no preference; fall through".
     let opts = extract_query_options(&cli.command);
     let explicit_format = opts
         .as_ref()
@@ -703,6 +715,10 @@ fn run_with_bridge(cli: Cli) -> anyhow::Result<()> {
         OutputFormat::Json
     } else if cli.json || opts.as_ref().is_some_and(|o| o.json) {
         OutputFormat::JsonCompact
+    } else if let Some(fmt) = env_format_preference() {
+        fmt
+    } else if let Some(fmt) = config_format_preference(&config) {
+        fmt
     } else {
         auto_detect_format(std::io::stdout().is_terminal())
     };
@@ -1832,6 +1848,39 @@ fn unwrap_bridge_response(value: serde_json::Value) -> Vec<serde_json::Value> {
     vec![value]
 }
 
+/// Output-format preference from the `GHIDRA_CLI_FORMAT` environment variable.
+///
+/// This is the primary lever for a non-TTY consumer that wants human-readable
+/// output rather than the piped-JSON default — most importantly an LLM agent,
+/// which can `export GHIDRA_CLI_FORMAT=compact` once for a session instead of
+/// passing `-o compact` on every command. Returns `None` when the variable is
+/// unset, empty, `"auto"`, or names an unknown format (so the decision falls
+/// through to the next level rather than erroring on a stray value).
+fn env_format_preference() -> Option<OutputFormat> {
+    let raw = std::env::var("GHIDRA_CLI_FORMAT").ok()?;
+    parse_format_preference(&raw)
+}
+
+/// Output-format preference from the persistent config `default_output_format`.
+///
+/// Returns `None` when unset, empty, `"auto"`, or unknown so the decision falls
+/// through to TTY auto-detection.
+fn config_format_preference(config: &Config) -> Option<OutputFormat> {
+    let raw = config.default_output_format.as_deref()?;
+    parse_format_preference(raw)
+}
+
+/// Parse a preference string into an [`OutputFormat`], treating empty and
+/// `"auto"` as "no preference" (`None`). Unknown values also yield `None` so a
+/// stray preference never hard-fails a command that would otherwise succeed.
+fn parse_format_preference(raw: &str) -> Option<OutputFormat> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("auto") {
+        return None;
+    }
+    OutputFormat::from_str(trimmed).ok()
+}
+
 /// Verify that a bridge is actually responding to commands.
 fn verify_bridge(client: &BridgeClient) -> anyhow::Result<()> {
     if !client.ping()? {
@@ -1881,5 +1930,45 @@ fn resolve_project_path(project: &Option<String>, config: &Config) -> anyhow::Re
         Ok(PathBuf::from(project_name))
     } else {
         Ok(project_dir.join(project_name))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn format_preference_treats_auto_and_empty_as_none() {
+        assert!(parse_format_preference("").is_none());
+        assert!(parse_format_preference("   ").is_none());
+        assert!(parse_format_preference("auto").is_none());
+        assert!(parse_format_preference("AUTO").is_none());
+    }
+
+    #[test]
+    fn format_preference_parses_known_formats() {
+        assert_eq!(
+            parse_format_preference("compact"),
+            Some(OutputFormat::Compact)
+        );
+        assert_eq!(parse_format_preference(" json "), Some(OutputFormat::Json));
+        assert_eq!(parse_format_preference("table"), Some(OutputFormat::Table));
+    }
+
+    #[test]
+    fn format_preference_ignores_unknown_values() {
+        // Unknown preferences fall through rather than hard-failing a command.
+        assert!(parse_format_preference("not-a-format").is_none());
+    }
+
+    #[test]
+    fn config_format_preference_reads_field() {
+        let mut config = Config::default(); // default_output_format = "auto"
+        assert!(config_format_preference(&config).is_none());
+        config.default_output_format = Some("compact".to_string());
+        assert_eq!(
+            config_format_preference(&config),
+            Some(OutputFormat::Compact)
+        );
     }
 }

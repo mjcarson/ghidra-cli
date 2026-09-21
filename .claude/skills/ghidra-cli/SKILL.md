@@ -41,6 +41,19 @@ CLI (Rust/clap) ──TCP──► GhidraCliBridge.java (GhidraScript in Ghidra 
 
 **Format auto-detection**: TTY → compact human-readable; pipe → json-compact. Override with `--json`, `--pretty`, or `-o FORMAT`.
 
+**Agents: prefer compact human-readable output.** When output is piped (non-TTY),
+the default is `json-compact`, which is token-heavy and forces you to re-format
+before feeding a model. To get compact human-readable text on every command
+without repeating `-o compact`, set the format preference once for the session:
+
+```bash
+export GHIDRA_CLI_FORMAT=compact   # applies to all commands this session
+```
+
+Precedence (high → low): `-o/--format` › `--pretty` › `--json` ›
+`GHIDRA_CLI_FORMAT` env › config `default_output_format` › TTY auto-detect.
+A value of `auto` (or empty) at the env/config levels means "no preference".
+
 ## Quick Start
 
 ```bash

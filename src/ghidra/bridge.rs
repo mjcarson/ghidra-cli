@@ -937,8 +937,14 @@ fn bridge_failure_hint(output: &str) -> String {
 }
 
 /// Find the analyzeHeadless script.
+///
+/// Stock Ghidra releases ship the headless launcher in `<install>/support/`
+/// (`analyzeHeadless` on Unix, `analyzeHeadless.bat` on Windows) — there is no
+/// `bin/` directory in a release. This must agree with the install layout in
+/// `setup.rs` and the Windows auto-detection in `Config::detect_ghidra_windows`,
+/// which both key off `support/`.
 pub fn find_headless_script(ghidra_install_dir: &Path) -> Result<PathBuf> {
-    let support_dir = ghidra_install_dir.join("bin");
+    let support_dir = ghidra_install_dir.join("support");
 
     #[cfg(unix)]
     let script_name = "analyzeHeadless";

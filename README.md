@@ -36,6 +36,23 @@ after that reuses the warm Ghidra instance and returns in well under a second.
 - **Flexible output** — human-readable, compact/pretty JSON, CSV/TSV, table, and more
 - **Powerful filtering** — expression-based filters (e.g. `size > 100 AND name ~ 'main'`)
 
+## Documentation
+
+This README is a condensed guide. The **full project documentation and
+specification** is an [mdbook](https://rust-lang.github.io/mdBook/) under
+[`docs/book/`](docs/book/) — it covers the architecture, project layout, the
+complete command and library reference, the wire protocol, and known
+limitations, and serves as the requirements document the project is planned
+against.
+
+```bash
+mdbook build docs/book     # render to docs/book/book/
+mdbook serve docs/book      # live-reloading local preview
+```
+
+If you don't have mdbook, the chapters are plain Markdown under
+[`docs/book/src/`](docs/book/src/) — start at `SUMMARY.md`.
+
 ## Architecture
 
 ```

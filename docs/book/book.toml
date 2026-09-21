@@ -1,0 +1,20 @@
+[book]
+title = "ghidra-cli"
+description = "Architecture, layout, and functionality specification for ghidra-cli — a Rust CLI and library that drives Ghidra headless over a direct Java bridge."
+authors = ["Alexander Kiselev"]
+language = "en"
+src = "src"
+
+[output.html]
+default-theme = "navy"
+preferred-dark-theme = "navy"
+git-repository-url = "https://github.com/akiselev/ghidra-cli"
+edit-url-template = "https://github.com/akiselev/ghidra-cli/edit/main/docs/book/{path}"
+additional-css = []
+
+[output.html.fold]
+enable = true
+level = 1
+
+[output.html.search]
+enable = true

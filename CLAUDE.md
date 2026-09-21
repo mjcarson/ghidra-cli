@@ -2,6 +2,22 @@
 
 See @AGENTS.md for agent-specific instructions.
 
+## Project Specification (authoritative)
+
+**The mdbook under `docs/book/` is the full specification and requirements
+document for this project.** It defines the architecture, project layout,
+complete command/library surface, wire protocol, and known limitations. Plan and
+design all new features, fixes, and behavior changes against it, and update the
+relevant chapter in the same change that alters documented behavior. Source
+files (`src/cli.rs`, `GhidraCliBridge.java`, `src/ipc/protocol.rs`,
+`src/models.rs`, `src/config.rs`, `src/format/mod.rs`) remain canonical and win
+on conflict; the book must then be corrected to match.
+
+- Book sources: `docs/book/src/` (start at `SUMMARY.md`)
+- Build/preview: `mdbook build docs/book` / `mdbook serve docs/book`
+- Spec process & how to keep it honest: `docs/book/src/reference/roadmap.md`
+- Known limitations backlog: `docs/book/src/reference/limitations.md`
+
 ## Key Files
 
 | What | When |
@@ -32,6 +48,7 @@ See @AGENTS.md for agent-specific instructions.
 
 | What | When |
 |------|------|
+| `docs/book/` (mdbook) | **Full project spec/requirements**: architecture, layout, commands, protocol, limitations. Plan features here. |
 | `CHANGELOG.md` | Reviewing version history and release notes |
 | `.claude/skills/ghidra-cli/SKILL.md` | Full command reference for AI agents (all commands, query options, workflows) |
 | `src/ghidra/README.md` | Understanding bridge lifecycle, PID file sequence, TOCTOU elimination, BridgeClient adoption |

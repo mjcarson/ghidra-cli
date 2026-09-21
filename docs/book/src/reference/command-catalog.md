@@ -1,0 +1,121 @@
+# Bridge Command Catalog
+
+This is the authoritative list of commands the Java bridge
+(`GhidraCliBridge.java`) implements — roughly **69** handlers. Each maps a wire
+`command` name to Ghidra API calls. The CLI and the async facade are thin
+wrappers over these.
+
+## Core
+
+| Bridge command | Purpose |
+|----------------|---------|
+| `ping` | Liveness check. |
+| `bridge_info` | Bridge metadata (current program, program count). |
+| `stats` | Program statistics. |
+
+## Program & analysis
+
+| Bridge command | Purpose |
+|----------------|---------|
+| `import` | Import a binary. |
+| `analyze` | Run auto-analysis. |
+| `list_programs` | List programs in the project. |
+| `open_program` | Open/switch program. |
+| `program_info` | Program metadata / summary. |
+| `program_close` | Close current program. |
+| `program_delete` | Delete a program. |
+| `program_export` | Export program (xml/json/asm/c). |
+
+## Functions
+
+| Bridge command | Purpose |
+|----------------|---------|
+| `list_functions` | List functions. |
+| `get_function` | Function details. |
+| `decompile` | Decompile a function. |
+| `disasm` | Disassemble. |
+| `find_calls` | Call sites for a target. |
+| `create_function` | Create a function. |
+| `delete_function` | Delete a function. |
+| `rename_function` | Rename a function. |
+| `function_set_signature` | Set full signature. |
+| `function_set_return_type` | Set return type. |
+| `function_set_calling_convention` | Set calling convention. |
+| `set_var_type` | Retype a variable. |
+
+## Strings, symbols, memory
+
+| Bridge command | Purpose |
+|----------------|---------|
+| `list_strings` | List strings. |
+| `list_imports` | List imports. |
+| `list_exports` | List exports. |
+| `memory_map` | Memory block layout. |
+| `read_memory` | Read bytes. |
+| (memory write / search) | Write/search memory. |
+| `symbol_list` | List symbols. |
+| `symbol_get` | Symbol details. |
+| `symbol_create` | Create symbol. |
+| `symbol_delete` | Delete symbol. |
+| `symbol_rename` | Rename symbol. |
+
+## Cross-references & graphs
+
+| Bridge command | Purpose |
+|----------------|---------|
+| `xrefs_to` | References to a target. |
+| `xrefs_from` | References from a target. |
+| `xrefs_list` | All references for a target. |
+| `graph_calls` | Whole-program call graph. |
+| `graph_callers` | Callers of a function. |
+| `graph_callees` | Callees of a function. |
+| `graph_export` | Export the graph. |
+
+## Types & comments
+
+| Bridge command | Purpose |
+|----------------|---------|
+| `type_list` | List types. |
+| `type_get` | Type details. |
+| `type_create` | Create a type. |
+| `type_apply` | Apply a type at an address. |
+| `type_delete` | Delete a type. |
+| `type_rename` | Rename a type. |
+| `type_create_enum` | Create an enum. |
+| `type_typedef` | Create a typedef. |
+| `type_add_field` | Add a struct field. |
+| `type_del_field` | Remove a struct field. |
+| `comment_list` | List comments. |
+| `comment_get` | Get a comment. |
+| `comment_set` | Set a comment. |
+| `comment_delete` | Delete a comment. |
+
+## Search, patch, diff
+
+| Bridge command | Purpose |
+|----------------|---------|
+| `find_string` | Find a string. |
+| `find_bytes` | Find a byte pattern. |
+| `find_function` | Find functions by pattern. |
+| `find_crypto` | Detect crypto constants. |
+| `find_interesting` | Heuristic findings. |
+| `patch_bytes` | Overwrite bytes. |
+| `patch_nop` | NOP out an instruction. |
+| `patch_export` | Export the patched program. |
+| `diff_programs` | Diff two programs. |
+| `diff_functions` | Diff two functions. |
+
+## Scripting & batch
+
+| Bridge command | Purpose |
+|----------------|---------|
+| `script_run` | Run a GhidraScript file. |
+| `script_python` | Run inline Python. |
+| `script_java` | Run inline Java. |
+| `script_list` | List available scripts. |
+| `batch` | Batch execution (also driven CLI-side). |
+
+> This table is maintained by hand against the `case "..."` handlers in
+> `GhidraCliBridge.java`. When adding a handler, add a row here and — if it
+> deserves a typed wrapper — a `BridgeClient`/`AsyncBridgeClient` method and a
+> row in [IPC & Wire Protocol](../architecture/ipc.md).

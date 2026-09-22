@@ -524,14 +524,23 @@ pub struct PatchResult {
 /// An export result from `patch_export` / `program_export`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ExportResult {
-    /// The bridge status string.
-    pub status: String,
-    /// The output path written to, when reported.
+    /// The bridge status string, when reported. A `json`/stdout export returns
+    /// the exported payload directly (no `status`), so this is optional.
     #[serde(default)]
+    pub status: Option<String>,
+    /// The export format, when reported.
+    #[serde(default)]
+    pub format: Option<String>,
+    /// The output path written to, when reported. The bridge emits this under
+    /// the `output` key.
+    #[serde(default, alias = "output")]
     pub path: Option<String>,
     /// The output size in bytes, when reported.
     #[serde(default)]
     pub size: Option<u64>,
+    /// The exported payload, for a `json`/stdout export with no output path.
+    #[serde(default)]
+    pub data: Option<serde_json::Value>,
 }
 
 /// A generic result for mutation commands (rename/create/delete/set/apply).
@@ -604,5 +613,35 @@ mod tests {
         });
         let patch: PatchResult = serde_json::from_value(payload).unwrap();
         assert_eq!(patch.bytes_written, Some(2));
+    }
+
+    /// A file-output export emits the path under `output`; ExportResult reads it
+    /// via the `path` alias.
+    #[test]
+    fn export_result_output_alias() {
+        let payload = serde_json::json!({
+            "status": "exported",
+            "format": "gzf",
+            "output": "/tmp/prog.gzf"
+        });
+        let export: ExportResult = serde_json::from_value(payload).unwrap();
+        assert_eq!(export.status.as_deref(), Some("exported"));
+        assert_eq!(export.path.as_deref(), Some("/tmp/prog.gzf"));
+    }
+
+    /// A `json`/stdout export returns the payload under `data`; ExportResult
+    /// decodes it (previously failed because `status` was required and the
+    /// payload had no `status`).
+    #[test]
+    fn export_result_json_stdout_envelope() {
+        let payload = serde_json::json!({
+            "status": "exported",
+            "format": "json",
+            "data": {"name": "prog", "functions": [{"name": "main"}]}
+        });
+        let export: ExportResult = serde_json::from_value(payload).unwrap();
+        assert_eq!(export.format.as_deref(), Some("json"));
+        assert!(export.data.is_some());
+        assert_eq!(export.data.unwrap()["functions"][0]["name"], "main");
     }
 }

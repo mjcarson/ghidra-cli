@@ -1280,11 +1280,15 @@ public class GhidraCliBridge extends GhidraScript {
             return errorResult("No binary_path provided");
         }
 
-        String programName = getArgString(args, "program");
+        // A caller may request an explicit program name via `program`. Ghidra's
+        // AutoImporter names the DomainFile after the source file, so when an
+        // explicit name is given we rename the imported file to match (below);
+        // otherwise the program is named from the binary's basename.
+        String requestedName = getArgString(args, "program");
         File binaryFile = new File(binaryPath);
-        if (programName == null || programName.isEmpty()) {
-            programName = binaryFile.getName();
-        }
+        String programName = (requestedName == null || requestedName.isEmpty())
+            ? binaryFile.getName()
+            : requestedName;
 
         Project project = state.getProject();
         if (project == null) {
@@ -1310,15 +1314,29 @@ public class GhidraCliBridge extends GhidraScript {
             }
 
             // Save and release - loadResults is a LoadResults<Program>
-            // Use reflection to handle API differences across Ghidra versions
+            // Use reflection to handle API differences across Ghidra versions.
+            //
+            // AutoImporter names the DomainFile after the binary. When an
+            // explicit name was requested, rename the SAVED DomainFile to it so a
+            // later open_program(name) finds it. The rename must happen AFTER
+            // save() — Loaded.save() creates the DomainFile from its own internal
+            // name (there is no pre-save name setter), so we rename the file it
+            // returns via getSavedDomainFile().setName(...).
+            boolean explicitName = requestedName != null && !requestedName.isEmpty();
+            String savedPathname = null; // pathname of the primary saved DomainFile
+            String savedName = null;     // its file-derived name (rename source)
             try {
-                java.lang.reflect.Method saveMethod = loadResults.getClass().getMethod("save", TaskMonitor.class);
-                // Actually it's per-loaded item; iterate
                 // LoadResults implements Iterable<Loaded<DomainObject>>
                 if (loadResults instanceof Iterable) {
                     for (Object loaded : (Iterable<?>) loadResults) {
                         java.lang.reflect.Method saveMeth = loaded.getClass().getMethod("save", TaskMonitor.class);
-                        saveMeth.invoke(loaded, mon);
+                        Object savedFileObj = saveMeth.invoke(loaded, mon);
+                        if (savedPathname == null && savedFileObj instanceof ghidra.framework.model.DomainFile) {
+                            ghidra.framework.model.DomainFile df =
+                                (ghidra.framework.model.DomainFile) savedFileObj;
+                            savedPathname = df.getPathname();
+                            savedName = df.getName();
+                        }
                     }
                 }
                 java.lang.reflect.Method releaseMethod = loadResults.getClass().getMethod("release", Object.class);
@@ -1326,6 +1344,30 @@ public class GhidraCliBridge extends GhidraScript {
             } catch (Exception reflectEx) {
                 // Fallback: try direct cast for older APIs
                 printerr("Import save warning: " + reflectEx.getMessage());
+            }
+
+            // Rename AFTER release so the DomainFile isn't held open (setName on
+            // an in-use file fails). Look the freshly-saved file up by pathname
+            // and rename it to the requested program name. On any failure (name
+            // clash, invalid name) keep the imported file-derived name and report
+            // it back so open_program(programName) below still matches.
+            if (explicitName && savedPathname != null
+                    && !programName.equals(savedName)) {
+                try {
+                    ghidra.framework.model.DomainFile df =
+                        project.getProjectData().getFile(savedPathname);
+                    if (df != null) {
+                        df.setName(programName);
+                    } else {
+                        programName = savedName;
+                    }
+                } catch (Exception renameEx) {
+                    printerr("Import rename warning: " + renameEx.getMessage());
+                    programName = savedName;
+                }
+            } else if (savedName != null) {
+                // No explicit name (or already matches): report the actual name.
+                programName = savedName;
             }
 
             JsonObject result = new JsonObject();
@@ -1641,7 +1683,14 @@ public class GhidraCliBridge extends GhidraScript {
                     return errorResult("Failed to write file: " + e.getMessage());
                 }
             } else {
-                return data;
+                // No output path: return a consistent envelope carrying the
+                // exported payload under `data`, so the typed library client can
+                // decode an ExportResult while the CLI still renders the content.
+                JsonObject result = new JsonObject();
+                result.addProperty("status", "exported");
+                result.addProperty("format", "json");
+                result.add("data", data);
+                return result;
             }
         } else if ("gzf".equals(exportFormat.toLowerCase())) {
             // GZF is a packed copy of the program's database. The bridge script

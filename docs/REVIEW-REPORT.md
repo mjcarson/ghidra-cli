@@ -10,9 +10,9 @@ The codebase is in **good overall health**. The bridge lifecycle (process-tree h
 
 The destructive `bridge status` (deleting discovery files of a live-but-busy JVM) was fixed in the review pass. A subsequent **pass-through purification pass** (see §0 below) then removed the heuristic analysis wrappers and closed several of the items this review had left open — including implementing `memory write` / `memory search`, replacing the `diff programs` stub with Ghidra's native engine, giving `diff functions` a real line-level diff, and fixing `patch nop` to emit architecture-correct NOPs. A follow-up **filter-DSL pass** then repaired the parser so `IN`, `EXISTS`/`EMPTY`/`NULL`, and `AND`/`OR` precedence all work (see §0.1). The remaining open items are lower-severity polish (numeric-vs-address comparison, the unused `--detach`/diff `--format` flags, the decompile-timeout ceiling) — see §6.
 
-A subsequent **interface-fidelity pass** (see §0.2) then audited the full three-hop command contract against the real Ghidra 12.1.3 source, auto-fixing 20+ behavior-preserving mismatches (null-body `create_function`, JSON-key drops in `decompile`/`patch`/`disasm`/`symbol get`, the x86-only pointer heuristic, the lowercase-NOP assembler failure, and the export `save()` lock bug) and recording the remaining product/semantics decisions in §6a.
+A subsequent **interface-fidelity pass** (see §0.2) then audited the full three-hop command contract against the real Ghidra 12.1.3 source, auto-fixing 20+ behavior-preserving mismatches (null-body `create_function`, JSON-key drops in `decompile`/`patch`/`disasm`/`symbol get`, the x86-only pointer heuristic, the lowercase-NOP assembler failure, and the export `save()` lock bug) and recording the remaining product/semantics decisions in §6a. A final **high-item resolution pass** (see §0.3) then cleared the three High items it left open — `import --program` rename, the `ExportResult` decode contract, and the `type create` arg — so the remaining open items are all Medium/Low polish.
 
-> **Reading order:** §0 (Purification Pass), §0.1 (Filter-DSL), and §0.2 (Interface Fidelity) reflect the *current* state and supersede any item below them that they mark resolved. §1–§7 are the original review findings, preserved for traceability.
+> **Reading order:** §0 (Purification), §0.1 (Filter-DSL), §0.2 (Interface Fidelity), and §0.3 (High-Item Resolution) reflect the *current* state and supersede any item below them that they mark resolved. §1–§7 are the original review findings, preserved for traceability.
 
 ### Headline counts
 
@@ -161,9 +161,9 @@ Validated against two compiled, non-stripped Rust fixtures (`/tmp/ghidra-cli-ifa
 
 The behavior-preserving fixes above are done; the following need a product/semantics decision and are recorded with severity + suggested action in §6.
 
-- **`type create` C-body parsing** (high) — argument is used verbatim as the struct name; C fields are silently dropped. Integrate `CParser` or keep the empty-struct + `add-field` contract. (Docs now describe the real behavior.)
-- **`import --program <name>` rename** (high) — the name is echoed but never applied; the subsequent `open_program(name)` fails. Rename the resulting `DomainFile`, or drop the `--program` arg.
-- **`program export json` / `ExportResult` shape** (high) — the json/stdout path returns no `status` (a required field) and every path emits `output` while the model declares `path`/`size`. Make `status` optional + alias `output`→`path`, or return an export-result envelope. Public model change.
+- ~~`type create` C-body parsing (high)~~ **RESOLVED (§0.3)** — contract clarified (empty-struct create), CLI arg renamed `definition`→`name`, docs corrected. Optional `CParser` support remains a future enhancement.
+- ~~`import --program <name>` rename (high)~~ **RESOLVED (§0.3)** — existing-project imports now rename the `DomainFile` to `<name>`; brand-new-project naming documented.
+- ~~`program export json` / `ExportResult` shape (high)~~ **RESOLVED (§0.3)** — model made tolerant (`status` optional, `output`→`path` alias, `data` payload); library decodes every path.
 - **`DataType` model is lossy** (medium) — drops `kind`/`path`/`components`/`members`/`base_type`. Additive model change.
 - **`graph calls total_functions`** (medium) — denominator includes externals while pages exclude them, so it is never reached. Report a non-external count or document the gap.
 - **`write_memory` byte count** (low) — `MutationResult` has no `bytes` field, so the reported count is dropped by the typed API. Return `PatchResult` or add a field.
@@ -175,6 +175,16 @@ The behavior-preserving fixes above are done; the following need a product/seman
 - **`list_programs analyzed` heuristic** (low) — derived from `funcCount > 1`, so a small analyzed program reports `analyzed=false`. Use a real analysis marker.
 - **`graph depth 0` magic value** (low) — means unbounded traversal; undocumented. Document or normalize.
 - Environment nuance: `import` aborts with Ghidra's raw "Directory not found: `<projects-dir>`" (exit 1) when `--projects-dir` does not pre-exist, instead of creating it or emitting a friendly message.
+
+---
+
+## 0.3 High-Item Resolution Pass — 2026-09-22
+
+_Resolves the three High interface items from §0.2 before the PR. Verified: `cargo build` + `cargo fmt` clean, 58 lib + 55 bin unit tests pass (3 new ExportResult decode tests), the Java bridge compiles against the installed Ghidra, and all three behaviors were confirmed end-to-end against a fixture binary._
+
+- **`type create` (#1)** — the CLI arg `definition` is renamed to `name` (it was always used as a struct name, never a C body). Help text, the sync client, and the `Types::create` facade doc now state the empty-struct + `add-field` contract. Wire-compatible (the handler already read `name`).
+- **`import --program NAME` (#2)** — `handleImport` renames the saved `DomainFile` to the requested name after `save()`/`release()` (renaming before release fails with a file-in-use lock). Confirmed: a second import into an existing project with `--program renamed2` produces `renamed2` in `program list`, and `open_program(renamed2)` succeeds. On a brand-new project the one-shot importer still names by binary basename (the imported program is opened immediately, so a file rename would contend with that lock); this is documented as a limitation rather than an error. **Collision analysis:** concurrency is isolated per *project* (bridge keyed by `md5(project_path)` + Ghidra's exclusive project lock), so program naming has no bearing on multi-agent safety; making `--program` work gives agents a clean way to avoid same-basename collisions when importing multiple binaries into one project.
+- **`program export` / `ExportResult` (#3)** — `ExportResult.status` is now `Option<String>`, `path` carries `#[serde(alias = "output")]`, a `format` field is added, and the json/stdout export returns a `{status, format, data}` envelope (payload under `data`) so the typed `Programs::export` decodes every path without discarding content. Three decode tests added.
 
 ---
 
@@ -292,9 +302,9 @@ _The behavior-preserving interface fixes landed in §0.2. The items below change
 
 | Severity | Area | File:Line | Issue | Suggested action |
 |----------|------|-----------|-------|------------------|
-| High | Types | `GhidraCliBridge.java` `handleTypeCreate` | `type create` uses the whole C definition string verbatim as the struct name and creates a zero-field struct; C body silently dropped. | Integrate `ghidra.app.util.cparser.C.CParser`, or keep the empty-struct + `add-field` contract (docs already corrected). |
-| High | Import | `GhidraCliBridge.java` `handleImport`; `src/main.rs`; `src/client/mod.rs` | `import --program NAME` echoes the name but never applies it; `AutoImporter` names the `DomainFile` from the file, so `open_program(NAME)` fails. | Rename the resulting `DomainFile` after load, or drop the `--program` arg from CLI/response. |
-| High | Programs | `GhidraCliBridge.java` `handleProgramExport`; `src/models.rs` `ExportResult` | `program export json`/stdout returns no `status` (required field) so `Programs::export` fails to decode; all paths emit `output` while the model declares `path`/`size`. | Make `status` `Option` + `#[serde(alias="output")]` on `path`, or return an export-result envelope for the json-stdout case. Public model change. |
+| ~~High~~ **RESOLVED (§0.3)** | Types | `handleTypeCreate` / `cli.rs` | `type create` creates an empty struct named by its argument (never parsed a C body). The CLI arg is renamed `definition`→`name` and docs describe the real contract; populate members with `add-field`. C-body parsing via `CParser` remains an optional future enhancement, not a bug. |
+| ~~High~~ **RESOLVED (§0.3)** | Import | `GhidraCliBridge.java` `handleImport`; `src/main.rs` | `import --program NAME` now renames the imported `DomainFile` to `NAME` (after save/release) for imports into an existing project, so `open_program(NAME)` succeeds. On a brand-new project the program is named from the binary basename (documented). |
+| ~~High~~ **RESOLVED (§0.3)** | Programs | `handleProgramExport`; `src/models.rs` `ExportResult` | `ExportResult.status` is now `Option`, `path` has `#[serde(alias="output")]`, and the json/stdout path returns an envelope carrying the payload under `data`. `Programs::export` decodes every path. |
 | Medium | Types | `src/models.rs` `DataType`; `GhidraCliBridge.java` type_get/type_list | Typed `DataType` drops `kind`/`path`/`components`/`members`/`base_type` the bridge already emits — the richest payload is unreachable. | Extend `DataType` with optional `kind`/`path` and component/member/base_type sub-structs. Additive API change. |
 | Medium | Graph | `GhidraCliBridge.java:3072` | `graph calls total_functions` = `getFunctionCount()` includes externals, but paging iterates non-external functions only, so the denominator is never reached. | Report a non-external count as the denominator, or document that `total_functions` includes externals while pages exclude them. |
 | Medium | Scripts | `GhidraCliBridge.java` `handleScriptRun` | `script run` resolves the path only inside Ghidra's registered script dirs, so an arbitrary absolute path fails despite the existence pre-check (the `-- args` forwarding itself is fixed in §0.2). | Register the script's parent dir via `GhidraScriptUtil` before `runScript`, or document the name-resolution contract. |

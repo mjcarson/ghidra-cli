@@ -1,7 +1,7 @@
 //! Data type operations for the [`crate::Ghidra`] facade (`ghidra.types`).
 //!
 //! [`Types`] lists and fetches data types and mutates the type manager: create
-//! from a C definition, apply to an address, delete/rename, create enums and
+//! an empty named struct, apply to an address, delete/rename, create enums and
 //! typedefs, and add/remove struct fields. Reads return typed
 //! [`crate::models::DataType`]; mutations return [`crate::models::MutationResult`].
 //!
@@ -67,17 +67,21 @@ impl Types {
         extract_obj(value)
     }
 
-    /// Create a data type from a C-style definition.
+    /// Create a new empty struct type with the given name.
+    ///
+    /// This registers an empty structure; populate its members with
+    /// [`Types::add_field`]. The argument is a type *name*, not a C
+    /// `struct { ... }` body.
     ///
     /// # Arguments
     ///
-    /// * `definition` - A C-style type definition (e.g. a `struct { ... }`)
+    /// * `name` - The name of the new struct type
     #[instrument(name = "Types::create", skip_all, err(Debug))]
-    pub async fn create(&self, definition: &str) -> Result<MutationResult> {
+    pub async fn create(&self, name: &str) -> Result<MutationResult> {
         // create the type and decode the echoed result
         let value = self
             .inner
-            .send("type_create", Some(json!({"definition": definition})))
+            .send("type_create", Some(json!({"name": name})))
             .await?;
         extract_obj(value)
     }

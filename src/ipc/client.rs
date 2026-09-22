@@ -300,8 +300,9 @@ impl BridgeClient {
         self.send_command("type_get", Some(json!({"name": name})))
     }
 
-    pub fn type_create(&self, definition: &str) -> Result<serde_json::Value> {
-        self.send_command("type_create", Some(json!({"definition": definition})))
+    /// Create a new empty struct type named `name` (populate with `type add-field`).
+    pub fn type_create(&self, name: &str) -> Result<serde_json::Value> {
+        self.send_command("type_create", Some(json!({"name": name})))
     }
 
     pub fn type_apply(&self, address: &str, type_name: &str) -> Result<serde_json::Value> {

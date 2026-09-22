@@ -548,6 +548,12 @@ fn run_with_bridge(cli: Cli) -> anyhow::Result<()> {
                         },
                     )?;
                     let client = BridgeClient::new(port);
+                    // On a brand-new project the one-shot importer names the
+                    // program from the binary's basename; `--program` does not
+                    // rename it here (the freshly-imported program is opened by
+                    // the bridge and a file rename would contend with that lock).
+                    // Renaming applies on subsequent imports into an existing
+                    // project (handled bridge-side in `handleImport`).
                     client.open_program(&name)?;
                     (client, name)
                 };
@@ -1006,7 +1012,7 @@ fn execute_via_bridge(
                     client.type_list(lim, filt.as_deref())
                 }
                 TypeCommands::Get(args) => client.type_get(&args.name),
-                TypeCommands::Create(args) => client.type_create(&args.definition),
+                TypeCommands::Create(args) => client.type_create(&args.name),
                 TypeCommands::Apply(args) => client.type_apply(&args.address, &args.type_name),
                 TypeCommands::Delete(args) => {
                     client.send_command("type_delete", Some(json!({"name": args.name})))

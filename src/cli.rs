@@ -640,7 +640,7 @@ pub enum TypeCommands {
     List(QueryOptions),
     /// Get type definition
     Get(TypeGetArgs),
-    /// Create type
+    /// Create a new empty struct type with the given name (populate with add-field)
     Create(CreateTypeArgs),
     /// Apply type to address
     Apply(ApplyTypeArgs),
@@ -669,7 +669,9 @@ pub struct TypeGetArgs {
 
 #[derive(Args, Clone, Serialize, Deserialize, Debug)]
 pub struct CreateTypeArgs {
-    pub definition: String,
+    /// Name of the new (empty) struct type. Populate members with `type add-field`.
+    /// This is a type name, not a C `struct { ... }` body.
+    pub name: String,
     #[arg(long)]
     pub program: Option<String>,
     #[arg(long)]

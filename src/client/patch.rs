@@ -107,7 +107,7 @@ mod tests {
         let payload = json!({"status": "success", "path": "/tmp/out.bin", "size": 1024});
         // decode via the exact path the `export` method uses
         let export: ExportResult = extract_obj(payload).unwrap();
-        assert_eq!(export.status, "success");
+        assert_eq!(export.status.as_deref(), Some("success"));
         assert_eq!(export.size, Some(1024));
     }
 

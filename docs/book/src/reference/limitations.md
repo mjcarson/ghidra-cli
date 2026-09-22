@@ -40,10 +40,13 @@ exists.
   non-external functions. A client that pages until the accumulated node count
   equals `total_functions` will never reach it; page until `next_cursor` is
   absent instead.
-- **`import --program <name>`** — the requested name is echoed in the response
-  but the imported `DomainFile` is named from the source binary by
-  `AutoImporter`; a subsequent `--program <name>` open resolves against the
-  binary-derived name, not the requested one.
+- **`import --program <name>` on a brand-new project** — importing into an
+  existing project renames the resulting program to `<name>`. On a *brand-new*
+  project (created by the one-shot importer) the program is named from the source
+  binary's basename and `--program` does not rename it; open the program by its
+  binary-derived name, or re-import into the now-existing project to assign a
+  name. (A brand-new project holds only the one imported program, so the name is
+  unambiguous.)
 - **`type create` makes an empty struct** — the argument is the new structure's
   name, not a C definition; fields are added with `type add-field`. A C-style
   `struct { ... }` body is not parsed.
@@ -52,11 +55,6 @@ exists.
 - **Inline `script python` / `script java`** — exposed as commands but always
   return an error; the Java bridge does not execute inline Python or Java. Use a
   `GhidraScript` file with `script run`.
-- **`program export --format json` in the library** — the CLI prints the JSON
-  program-info payload, but the typed `Programs::export` facade expects an
-  export-result envelope with a `status` field, so the `json`/no-output path is
-  not consumable through the typed library method. File-based exports report the
-  written path under an `output` key.
 
 ## Analysis / target coverage
 

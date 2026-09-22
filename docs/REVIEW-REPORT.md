@@ -31,6 +31,14 @@ Build after fixes: **clean**. Tests after fixes: **40/40 in-crate unit tests pas
 
 _A follow-up pass made the tool a thinner pass-through over real Ghidra APIs: it removed the home-grown "analysis" heuristics, replaced a stub and a naive algorithm with real implementations, implemented two missing handlers, and hardened one silent cap. Verified: `cargo build` clean, `cargo fmt --check` clean, **45/45 lib+bin unit tests pass** (incl. 5 new `ipc::diff` hunk tests), all test targets compile, and the Java bridge compiles against the Ghidra 12.1.3 runtime jars. Documentation (README, mdbook, SKILL) was reconciled to present tense with no references to the removed features._
 
+> **Provenance note.** The purification workflow's final reporting step failed on
+> an output-schema error; the code and test changes had already landed. This
+> section was reconstructed by (a) verifying the working tree directly and (b)
+> reading the workflow journal's completed agent results. Operational caveats the
+> investigation agents surfaced — `diff programs` cost/peak-memory on large
+> binaries, and the `graph` cursor being a point-in-time snapshot — are recorded
+> in `docs/book/src/reference/limitations.md`.
+
 ### Changes
 
 - **Removed `find crypto` and `find interesting` entirely** — these were our own heuristics (hardcoded thresholds / a 9-word name list / a 3-entry crypto-constant table whose SHA and MD5 constants were wrong), not Ghidra analysis. Deleted from `cli.rs`, `main.rs`, `ipc/client.rs`, `client/find.rs`, and the Java bridge (`handleFindCrypto`/`handleFindInteresting` + dispatch). `find` now exposes `string`, `bytes`, `function`, `calls`.

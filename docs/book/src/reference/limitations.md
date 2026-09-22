@@ -17,8 +17,20 @@ exists.
   is the scheduled next task.
 - **`diff programs` / diff `--format`** — `diff programs` requires `<program1>` to
   be the currently-loaded program (the bridge opens `<program2>` from the project
-  to compare against it). The `--format` flag on the `diff` subcommands is
-  accepted but not yet applied to the diff output.
+  to compare against it). Both programs are held open for the diff, so peak memory
+  is roughly the sum of the two programs, and `getDifferences` walks the whole
+  address set — expect it to be slow on large binaries. The `--format` flag on the
+  `diff` subcommands is accepted but not yet applied to the diff output.
+- **`graph` cursor is a point-in-time snapshot** — the `graph_calls`/`graph_export`
+  keyset cursor (`next_cursor`) is stable across pages only while the program is
+  not re-analyzed between requests; creating or deleting functions shifts the set
+  and invalidates an in-flight cursor. `graph_callers`/`graph_callees` are bounded
+  by depth + a visited-set (no cursor, no silent truncation); stateless cursoring
+  for those recursive traversals is deferred to a future stage.
+- **`diff functions` is a textual diff** — the line-level LCS diff of decompiled C
+  flags decompiler-renamed locals (e.g. `iVar1` vs `iVar2`) and address-suffixed
+  labels as changes. A semantically-pinned comparison is a possible future
+  enhancement.
 - **`x-ref list <target>`** — a target is effectively required (clap enforces a
   positional or `--target`); it is passed through to the `xrefs_list` bridge
   command.

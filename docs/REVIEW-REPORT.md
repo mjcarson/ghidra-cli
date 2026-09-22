@@ -10,7 +10,9 @@ The codebase is in **good overall health**. The bridge lifecycle (process-tree h
 
 The destructive `bridge status` (deleting discovery files of a live-but-busy JVM) was fixed in the review pass. A subsequent **pass-through purification pass** (see §0 below) then removed the heuristic analysis wrappers and closed several of the items this review had left open — including implementing `memory write` / `memory search`, replacing the `diff programs` stub with Ghidra's native engine, giving `diff functions` a real line-level diff, and fixing `patch nop` to emit architecture-correct NOPs. A follow-up **filter-DSL pass** then repaired the parser so `IN`, `EXISTS`/`EMPTY`/`NULL`, and `AND`/`OR` precedence all work (see §0.1). The remaining open items are lower-severity polish (numeric-vs-address comparison, the unused `--detach`/diff `--format` flags, the decompile-timeout ceiling) — see §6.
 
-> **Reading order:** §0 (Purification Pass) reflects the *current* state and supersedes any item below it that it marks resolved. §1–§7 are the original review findings, preserved for traceability.
+A subsequent **interface-fidelity pass** (see §0.2) then audited the full three-hop command contract against the real Ghidra 12.1.3 source, auto-fixing 20+ behavior-preserving mismatches (null-body `create_function`, JSON-key drops in `decompile`/`patch`/`disasm`/`symbol get`, the x86-only pointer heuristic, the lowercase-NOP assembler failure, and the export `save()` lock bug) and recording the remaining product/semantics decisions in §6a.
+
+> **Reading order:** §0 (Purification Pass), §0.1 (Filter-DSL), and §0.2 (Interface Fidelity) reflect the *current* state and supersede any item below them that they mark resolved. §1–§7 are the original review findings, preserved for traceability.
 
 ### Headline counts
 
@@ -88,6 +90,91 @@ _A focused pass repaired the filter-expression parser (`src/filter/parser.rs`). 
   end-to-end `Filter::parse` + `evaluate` tests (including one that fails under
   the old left-to-right grouping). The stale `IN`/`EXISTS`/`NULL` entry was
   removed from `docs/book/src/reference/limitations.md`.
+
+---
+
+## 0.2 Interface Fidelity Pass (three-hop contract audit) — 2026-09-22
+
+_This pass audits the **three-hop interface contract** of every command — (1) the Rust client's arg keys/types → (2) the Java handler's Ghidra-API calls and JSON payload → (3) the Rust consumer (`unwrap_bridge_response`, the formatters, and the typed `models.rs`). Each finding was verified against the **real Ghidra 12.1.3 source** at `/home/ubuntu/ghidra` (actual method signatures, nullability, and semantics), not just against our own docs, then live-validated against ground-truth fixtures. `cargo build` clean; `cargo fmt` clean; **111 lib+bin unit tests pass** (56 lib + 55 bin, including the new `models.rs` decode tests); the Java bridge compiles against the Ghidra runtime jars (verified via `doctor`'s real `javac` check)._
+
+### Audit summary
+
+**34 interface findings** were verified against the Ghidra source across five command groups:
+
+| Group | Findings | Highlights (severity) |
+|-------|----------|-----------------------|
+| functions | 5 | `create_function` null-body throw (high); `decompile` `variables`→`vars` key drop (medium); `disasm` `operands` array-vs-scalar decode failure (medium) |
+| types-symbols-comments | 6 | `Symbols::get` cannot decode the `symbols` envelope (high); `type create` discards C body (high); lossy `DataType` model (medium) |
+| xrefs-graph | 5 | DOT label not escaped (medium); `total_functions` counts externals but pages exclude them (medium); `depth 0` magic value, cursor string-mismatch, `caller:"unknown"` sentinel (low) |
+| memory-strings-search-patch | 9 | `bytes`→`bytes_written` key drop (high); x86-only pointer range + fixed 8-byte window + hand-rolled address parse + missing null-guard in `read_memory` (high/medium/low); `find_bytes`/`find_string` silent 100-cap and length/hex inconsistencies (medium/low) |
+| program-analysis-diff-script | 9 | `import --program` rename never applied (high); `program export json` returns no `status` so `ExportResult` fails to decode (high); `program_export` unconditional `save()` breaks every non-json format (high, live-validated); `patch_export`/`script_run args`/`script_run` path/`program_info` NPE (medium/low) |
+
+Each finding names the exact hop, the Ghidra source line that governs the correct behavior, and whether it is behavior-preserving (auto-fixable) or a product/semantics decision.
+
+### Auto-fixed this pass (code + tests + docs)
+
+**Java handler (`src/ghidra/scripts/GhidraCliBridge.java`):**
+- `create_function` (~761) — replaced `fm.createFunction(name, addr, null, …)` (which throws `IllegalArgumentException("Function body must contain the entrypoint")` per `FunctionManagerDB`) with `CreateFunctionCmd(name, addr, null, source).applyTo(currentProgram, monitor)` + `getListing().getFunctionAt(addr)`, surfacing `cmd.getStatusMsg()` on failure. Added `import ghidra.app.cmd.function.CreateFunctionCmd;`.
+- `decompile` with_vars (~909) — renamed the emitted JSON key `variables` → `vars` to match `models.rs DecompileResult.vars`; the CLI full-format reader (`format/mod.rs:355`) now reads `vars` in the same change.
+- `find_calls` (~1975) — emit `JsonNull` for a missing caller instead of the sentinel string `"unknown"`, matching the xrefs handlers.
+- `xrefs_from` / `xrefs_list` (~1121, ~1222) — replaced `body.getAddresses(true)` + per-address `getReferencesFrom` with `getReferenceSourceIterator(func.getBody(), true)` (same references, only visits addresses with outgoing refs).
+- `find_string` (~1799) — phase-1 length now uses `val.length()` (char count) to match `list_strings` and the documented meaning; phase-2 now tracks past the 100-cap and emits `truncated`.
+- `find_bytes` (~1928) — reject odd-length hex; track `total` past the 100-cap and emit `truncated`.
+- `program_info` (~490) — null-guard `image_base` / `min_address` / `max_address` (emit `JsonNull` instead of NPE-ing on `.toString()` for a program with no memory blocks).
+- `graph export` DOT (~318, ~3288) — added `escapeDotString()` (escapes `\`, `"`, `\n`) and applied it to the node label so demangled names with quotes/backslashes cannot corrupt the DOT.
+- `graph_calls` cursor (~3089) — compare the resume function against the normalized `startAddr` instead of raw string-equality with the `after` arg, so hand-formed cursors (`0x401000` vs `00401000`) do not duplicate the boundary function.
+- `read_memory` (~3960+) — added the missing `currentProgram == null` guard; resolve the address via `resolveAddress()`; decode pointer windows using `getDefaultPointerSize()` and language endianness instead of the hardcoded x86-only `0x00401000..0x05bb99ff` 8-byte-LE assumption, gated by `memory.contains(funcAddr)`.
+- `patch_bytes` / `patch_nop` (~3524, ~3573) — resolve addresses via `resolveAddress()` (accept symbols / `FUN_<hex>` / named-hex); `patch_bytes` rejects odd-length hex.
+- `patch_nop` assembler (~3606) — try uppercase `"NOP"` first, then `"nop"`; the x86 SLEIGH assembler is case-sensitive and rejected lowercase (live-validation HIGH: `patch nop` was fully broken on x86-64).
+- `patch_export` (~3697) — capture and check the boolean return of `Exporter.export()`; return `errorResult` (with `getMessageLog()`) on `false` instead of reporting phantom success.
+- `program_export` generic branch (~1729) — removed the unconditional `currentProgram.save()` that broke every non-json export (`c/cpp/xml/asm/binary/hex/html`) with "Unable to lock due to active transaction" (a freshly analyzed program is always `isChanged()==true`, and the bridge's long-lived headless transaction holds the exclusive DB lock). These exporters serialize the live in-memory program, so no save is needed.
+
+**Typed models (`src/models.rs`):**
+- `Instruction.operands` changed `Option<String>` → `Vec<String>` (`#[serde(default)]`) to match the JSON array the bridge sends, fixing the `Functions::disasm` deserialize error.
+- `PatchResult.bytes_written` got `#[serde(alias = "bytes")]` so the bridge's `bytes` key populates the field for `patch bytes` / `patch nop` / `memory write`.
+- `MemoryPointer`/`MemoryRead` doc comments corrected to the variable-width, endianness-aware decoding.
+
+**Typed client (`src/client/symbols.rs`):**
+- `Symbols::get` now unwraps the `symbols` envelope the bridge always returns (`extract_list::<Symbol>(value, "symbols")?.into_iter().next()`), so the method works instead of erroring "missing field name".
+
+**Tests (`tests/`):**
+- `tests/model_decode_tests.rs` (NEW, non-Ghidra) — 10 tests pinning the bridge→Rust decode contract (hop 3): `Instruction.operands` array decode (+ default-empty), `PatchResult.bytes_written` via the `bytes` alias (+ canonical key), `DecompileResult.vars` from the renamed key (+ guard that legacy `variables` is ignored), `MemoryRead` variable-width pointer windows + missing-`function` `None`, and an optional caller field accepting an explicit `null`.
+- `tests/interface_fix_tests.rs` (NEW, Ghidra-gated, `require_ghidra!()`, `#[serial]`) — 5 end-to-end tests for the runtime HIGHs with no prior coverage: `program export c` must not hit the lock error and must write the file; `program export` with no output fails clearly; `disasm --json` decodes typed `Instruction`s with populated `operands`; `decompile --with-vars` populates `DecompileResult.vars`; `patch bytes` rejects odd-length hex.
+- In-crate unit tests added to `src/models.rs` and `src/client/symbols.rs` for the alias/envelope/array decodes.
+
+**Docs (`docs/book/src/**`):**
+- `cli/functions.md` — corrected `function calls` to "call sites that call this function (its callers)" to match the `find_calls` handler (references TO the entry filtered by `isCall()`).
+- `cli/search-patch.md` — documented that `find calls` returns callers; `find bytes` requires even-length hex; both `find bytes`/`find string` cap at 100 with a `truncated` flag (`find bytes` also reports `total`); `find string` length is a character count; and `patch bytes`/`patch nop` now resolve addresses via `resolveAddress()` and reject odd-length hex.
+- `cli/strings-symbols-memory.md` — rewrote `memory read`: address resolves through `resolveAddress()` and the `pointers` array uses the program's real pointer size and endianness with function annotation guarded by the memory map (no longer x86-only 8-byte LE).
+- `cli/types-comments.md` — `type create` documented as creating a new empty struct named by its argument (no C-body parsing; populate with `add-field`); `--comment-type` corrected to the actually-accepted `EOL/pre/post/plate` (dropped the unsupported `repeatable`) and removed the stale limitations pointer.
+- `cli/scripts-diff-batch.md` — removed `script python`/`script java` from the runnable list and documented them as always-error in bridge mode; documented that `script run` forwards `-- args...`.
+
+### Live-validation outcomes (ground-truth fixtures)
+
+Validated against two compiled, non-stripped Rust fixtures (`/tmp/ghidra-cli-iface-fixtures/{fixture_a,fixture_b}.rs`, 698 / 692 functions; projects at `/tmp/ghidra-cli-iface-projects/{iface1,iface2}`).
+
+**Confirmed working against ground truth** (do not re-flag): `doctor` (Ghidra 12.1.3 / JDK 25, bridge compiles); import (both fixtures); `function list/get/decompile/disasm` (`decompile secret_check` reproduced source exactly, `disasm` returns the `operands` array); `find string/bytes/function/calls`; `x-ref to/from` (call/data/indirection refs with from/to function + ref_type); `graph callers/callees` (accurate call graph); `memory read/write/search` roundtrip; `symbol list` (default-1000 / `--count` 11029 / `--limit` honored, name filter); `type list/get`, `type add-field`; `comment set/get` (EOL + PRE); `diff functions` (LCS hunks accurate); `stats`; `program info`; `program export json`; `dump strings/functions`; `strings list`; `query`; the filter DSL `~` operator.
+
+**HIGH/MEDIUM issues confirmed live and now fixed:** `program export c/cpp/xml/asm/binary/hex/html` failing "Unable to lock due to active transaction" (reproduced on a pristine project — root-caused to the unconditional `save()`, now removed) and `patch nop` failing on x86-64 (lowercase-mnemonic SLEIGH rejection, now tries uppercase first). Both refuted earlier optimistic claims and are resolved.
+
+### Remaining interface issues (deferred — see the open-items tables in §6)
+
+The behavior-preserving fixes above are done; the following need a product/semantics decision and are recorded with severity + suggested action in §6.
+
+- **`type create` C-body parsing** (high) — argument is used verbatim as the struct name; C fields are silently dropped. Integrate `CParser` or keep the empty-struct + `add-field` contract. (Docs now describe the real behavior.)
+- **`import --program <name>` rename** (high) — the name is echoed but never applied; the subsequent `open_program(name)` fails. Rename the resulting `DomainFile`, or drop the `--program` arg.
+- **`program export json` / `ExportResult` shape** (high) — the json/stdout path returns no `status` (a required field) and every path emits `output` while the model declares `path`/`size`. Make `status` optional + alias `output`→`path`, or return an export-result envelope. Public model change.
+- **`DataType` model is lossy** (medium) — drops `kind`/`path`/`components`/`members`/`base_type`. Additive model change.
+- **`graph calls total_functions`** (medium) — denominator includes externals while pages exclude them, so it is never reached. Report a non-external count or document the gap.
+- **`write_memory` byte count** (low) — `MutationResult` has no `bytes` field, so the reported count is dropped by the typed API. Return `PatchResult` or add a field.
+- **`list_strings` `encoding`/`references`** (low) — never emitted; model fields are permanently empty. Populate or document.
+- **`symbol_get` hex-like-name precedence** (low) — an all-hex name is treated as an address and can return "No symbol at address" before the name lookup. Fall through on empty result.
+- **`Symbol` model asymmetry** (low) — `is_primary` emitted only by `symbol_list` and absent from the model; `namespace` declared but never emitted. Pick a canonical shape.
+- **`script run` behavior** (medium) — the two-arg `runScript(path, args)` fix forwards `-- args`, but the path is still resolved only inside Ghidra's script dirs, so an arbitrary absolute path fails despite the existence pre-check. Register the parent dir or document the name-resolution contract.
+- **`script python` / `script java`** (low) — always error in bridge mode; dead CLI surface (now documented as such). Implement or hide.
+- **`list_programs analyzed` heuristic** (low) — derived from `funcCount > 1`, so a small analyzed program reports `analyzed=false`. Use a real analysis marker.
+- **`graph depth 0` magic value** (low) — means unbounded traversal; undocumented. Document or normalize.
+- Environment nuance: `import` aborts with Ghidra's raw "Directory not found: `<projects-dir>`" (exit 1) when `--projects-dir` does not pre-exist, instead of creating it or emitting a friendly message.
 
 ---
 
@@ -198,6 +285,28 @@ Prioritized. Everything below was **deferred by the fixers** (non-auto-fixable: 
 | Medium | CLI | `src/cli.rs:978` (DiffPrograms), `989-990` (DiffFunctions) | `--format` on both diff subcommands accepted but never consumed. | Remove the unused field, OR plumb it through client/facade/bridge. CLI-surface change. |
 | Medium | Format | `src/main.rs:704` | Invalid explicit `-o/--format` value silently ignored (`.ok().flatten()`); typo falls through instead of failing. | Propagate `OutputFormat::from_str` error for an explicit `-o` value; fail fast with a clear message. |
 | Low | Core | `src/ghidra/mod.rs:21` | `GhidraClient::new()` creates the projects dir as a construction side effect, even from read-only `doctor`. | Move dir creation into write paths, or add a non-mutating constructor for diagnostic callers. |
+
+### 6a. Interface-fidelity open items (§0.2) — deferred product/semantics decisions
+
+_The behavior-preserving interface fixes landed in §0.2. The items below change a public model, a CLI contract, or documented semantics and were deferred._
+
+| Severity | Area | File:Line | Issue | Suggested action |
+|----------|------|-----------|-------|------------------|
+| High | Types | `GhidraCliBridge.java` `handleTypeCreate` | `type create` uses the whole C definition string verbatim as the struct name and creates a zero-field struct; C body silently dropped. | Integrate `ghidra.app.util.cparser.C.CParser`, or keep the empty-struct + `add-field` contract (docs already corrected). |
+| High | Import | `GhidraCliBridge.java` `handleImport`; `src/main.rs`; `src/client/mod.rs` | `import --program NAME` echoes the name but never applies it; `AutoImporter` names the `DomainFile` from the file, so `open_program(NAME)` fails. | Rename the resulting `DomainFile` after load, or drop the `--program` arg from CLI/response. |
+| High | Programs | `GhidraCliBridge.java` `handleProgramExport`; `src/models.rs` `ExportResult` | `program export json`/stdout returns no `status` (required field) so `Programs::export` fails to decode; all paths emit `output` while the model declares `path`/`size`. | Make `status` `Option` + `#[serde(alias="output")]` on `path`, or return an export-result envelope for the json-stdout case. Public model change. |
+| Medium | Types | `src/models.rs` `DataType`; `GhidraCliBridge.java` type_get/type_list | Typed `DataType` drops `kind`/`path`/`components`/`members`/`base_type` the bridge already emits — the richest payload is unreachable. | Extend `DataType` with optional `kind`/`path` and component/member/base_type sub-structs. Additive API change. |
+| Medium | Graph | `GhidraCliBridge.java:3072` | `graph calls total_functions` = `getFunctionCount()` includes externals, but paging iterates non-external functions only, so the denominator is never reached. | Report a non-external count as the denominator, or document that `total_functions` includes externals while pages exclude them. |
+| Medium | Scripts | `GhidraCliBridge.java` `handleScriptRun` | `script run` resolves the path only inside Ghidra's registered script dirs, so an arbitrary absolute path fails despite the existence pre-check (the `-- args` forwarding itself is fixed in §0.2). | Register the script's parent dir via `GhidraScriptUtil` before `runScript`, or document the name-resolution contract. |
+| Low | Memory | `src/client/memory.rs`; `src/models.rs` `MutationResult` | `memory write` byte count is dropped: `MutationResult` has no `bytes` field. | Return `PatchResult` (with `bytes_written`) from `memory.write`, or add a `bytes` field. Public return-type change. |
+| Low | Strings | `GhidraCliBridge.java` list_strings; `src/models.rs` `StringData` | `list_strings` never emits `encoding` or `references`, so those model fields are permanently empty. | Populate from `StringDataInstance.getCharsetName()` / `ReferenceManager.getReferencesTo`, or document as unsupported. |
+| Low | Symbols | `GhidraCliBridge.java:2024-2054` | `symbol_get` treats an all-hex-digit name as an address and can return "No symbol at address" before the name lookup. | On an empty address result, fall through to the name lookup instead of returning early. |
+| Low | Symbols | `GhidraCliBridge.java` symbol handlers; `src/models.rs` `Symbol` | `is_primary` emitted only by `symbol_list` and absent from the model; `namespace` declared but never emitted — asymmetric surface. | Emit `is_primary`+`namespace` consistently and add `is_primary` to the model, or drop the unused `namespace` field. |
+| Low | Scripts | `GhidraCliBridge.java:3810-3816`; `src/cli.rs` | `script python` / `script java` always error in bridge mode — dead CLI surface (now documented). | Implement inline execution (PyGhidra / GhidraScriptProvider), or hide/deprecate the subcommands. |
+| Low | Programs | `GhidraCliBridge.java:1392,1406` | `program list` derives `analyzed` from `funcCount > 1`, so a small analyzed program reports `analyzed=false`. | Use the program's ANALYZED option/property rather than a function-count heuristic. |
+| Low | Graph | `GhidraCliBridge.java:3131,3148` | `graph callers/callees --depth 0` is an undocumented magic value meaning unbounded traversal. | Document the `depth=0 = unlimited` convention, or reject/normalize `0`. |
+| Low | Functions | `src/models.rs:80-94`; `GhidraCliBridge.java` functionToJson | `Function.parameters`/`local_variables`/`calls`/`called_by`/`decompiled` are declared but no functions-group handler emits them (safe defaults, but expectation drift). | Populate in `functionToJson`, or amend the model doc comments to state no current handler emits them. |
+| Low/Env | Import | analyzeHeadless launch | `import` aborts with Ghidra's raw "Directory not found: `<projects-dir>`" (exit 1) when `--projects-dir` does not pre-exist. | Create the directory first, or emit a friendly message. |
 | Low | IPC / correctness | `GhidraCliBridge.java:3849` | `handleReadMemory()` hardcodes function-pointer range `0x00401000..0x05bb99ff` (32-bit x86 only); wrong for 64-bit/PIE/non-x86; ignores symbols/non-default spaces. | Derive code range from memory blocks / `getFunctionAt`; resolve base via `resolveAddress()`. |
 | Low | Query | `src/query/mod.rs:183` | `--count` returns paginated length, not total matches, when combined with `--limit`/`--offset`. | Count the pre-pagination filtered set, or document that `--count` respects pagination. Decide semantics + test. |
 | Low | Query | `src/query/mod.rs:249` | Sort uses `as_f64()` (loses precision >2^53); mixed/missing-type keys sort as `Equal` (arbitrary order). | Compare via `as_i64()/as_u64()` for integrals; define ordering for missing keys. |

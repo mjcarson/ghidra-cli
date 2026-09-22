@@ -221,9 +221,9 @@ pub struct Instruction {
     pub address: String,
     /// The instruction mnemonic.
     pub mnemonic: String,
-    /// The rendered operand string, when present.
+    /// The operands as emitted by the bridge, one entry per operand.
     #[serde(default)]
-    pub operands: Option<String>,
+    pub operands: Vec<String>,
     /// The raw instruction bytes as a hex string, when present.
     #[serde(default)]
     pub bytes: Option<String>,
@@ -441,19 +441,21 @@ pub struct MemoryRead {
     pub size: usize,
     /// The read bytes as a lowercase hex string.
     pub hex: String,
-    /// The bytes reinterpreted as 8-byte little-endian pointers.
+    /// The bytes reinterpreted as pointers, using the program's pointer size
+    /// and endianness.
     #[serde(default)]
     pub pointers: Vec<MemoryPointer>,
 }
 
-/// One 8-byte pointer-sized window from a [`MemoryRead`].
+/// One pointer-sized window from a [`MemoryRead`], sized to the program's
+/// default pointer width.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct MemoryPointer {
     /// The byte offset of this window within the read.
     pub offset: usize,
     /// The absolute address of this window, as a hex string.
     pub address: String,
-    /// The little-endian value at this window, as a hex string.
+    /// The decoded value at this window, as a hex string.
     pub value: String,
     /// The function this value points at, when it resolves to one.
     #[serde(default)]
@@ -510,8 +512,9 @@ pub struct PatchResult {
     /// The patched address, when reported.
     #[serde(default)]
     pub address: Option<String>,
-    /// The number of bytes written, when reported.
-    #[serde(default)]
+    /// The number of bytes written, when reported. The bridge emits this under
+    /// the `bytes` key.
+    #[serde(default, alias = "bytes")]
     pub bytes_written: Option<usize>,
     /// The original bytes (pre-patch) as a hex string, when reported.
     #[serde(default)]
@@ -557,4 +560,49 @@ pub struct MutationResult {
     /// The affected address, when reported.
     #[serde(default)]
     pub address: Option<String>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The bridge emits `operands` as a JSON array of strings; the model must
+    /// deserialize it as `Vec<String>` (not a scalar).
+    #[test]
+    fn instruction_operands_decode_from_array() {
+        let payload = serde_json::json!({
+            "address": "00401000",
+            "mnemonic": "MOV",
+            "operands": ["EAX", "0x1"],
+            "bytes": "b801000000"
+        });
+        let insn: Instruction = serde_json::from_value(payload).unwrap();
+        assert_eq!(insn.mnemonic, "MOV");
+        assert_eq!(insn.operands, vec!["EAX".to_string(), "0x1".to_string()]);
+    }
+
+    /// An instruction with no operands (bridge omits the key) decodes to an
+    /// empty vec rather than erroring.
+    #[test]
+    fn instruction_operands_default_empty() {
+        let payload = serde_json::json!({
+            "address": "00401000",
+            "mnemonic": "RET"
+        });
+        let insn: Instruction = serde_json::from_value(payload).unwrap();
+        assert!(insn.operands.is_empty());
+    }
+
+    /// The bridge reports the patched byte count under `bytes`; PatchResult
+    /// must map it onto `bytes_written` via the serde alias.
+    #[test]
+    fn patch_result_bytes_alias() {
+        let payload = serde_json::json!({
+            "status": "patched",
+            "address": "00401000",
+            "bytes": 2
+        });
+        let patch: PatchResult = serde_json::from_value(payload).unwrap();
+        assert_eq!(patch.bytes_written, Some(2));
+    }
 }

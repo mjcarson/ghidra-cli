@@ -115,7 +115,7 @@ ghidra function list [QUERY_OPTS]           # aliases: fn, func, functions
 ghidra function get TARGET [QUERY_OPTS]     # TARGET = name or 0xADDRESS
 ghidra function decompile TARGET [--with-vars] [--with-params] [QUERY_OPTS]
 ghidra function disasm TARGET [QUERY_OPTS]
-ghidra function calls TARGET [QUERY_OPTS]   # outgoing calls
+ghidra function calls TARGET [QUERY_OPTS]   # call sites that call TARGET (its callers)
 ghidra function xrefs TARGET [QUERY_OPTS]   # incoming references
 ghidra function rename OLD NEW [--project P] [--program PROG]
 ghidra function create ADDRESS [NAME] [--project P] [--program PROG]
@@ -158,10 +158,14 @@ ghidra symbol rename OLD NEW [--project P] [--program PROG]
 
 ```bash
 ghidra memory map [QUERY_OPTS]              # alias: mem
-ghidra memory read ADDRESS SIZE [QUERY_OPTS]
+ghidra memory read ADDRESS SIZE [QUERY_OPTS]   # ADDRESS = name, 0xADDR, or FUN_<hex>
 ghidra memory write ADDRESS BYTES [--project P] [--program PROG]
 ghidra memory search PATTERN [QUERY_OPTS]
 ```
+
+`memory read` decodes a `pointers` array using the program's own pointer size
+and endianness, annotating any window that points at a function entry with its
+name.
 
 ### Cross-References
 
@@ -178,7 +182,7 @@ Note: `x-ref list` currently accepts an optional target in clap, but runtime ign
 ```bash
 ghidra type list [QUERY_OPTS]               # alias: types  (includes "kind" field: struct/union/enum/typedef/pointer/array/other)
 ghidra type get NAME [QUERY_OPTS]           # shows struct fields, enum members, typedef base type, kind
-ghidra type create DEFINITION [--project P] [--program PROG]        # create empty struct
+ghidra type create NAME [--project P] [--program PROG]             # create empty struct named NAME (populate with add-field)
 ghidra type apply ADDRESS TYPE_NAME [--project P] [--program PROG]
 ghidra type delete NAME [--project P] [--program PROG]              # alias: rm
 ghidra type rename OLD NEW [--project P] [--program PROG]           # alias: mv
@@ -193,7 +197,7 @@ ghidra type del-field STRUCT_NAME --name FIELD [--project P] [--program PROG]
 ```bash
 ghidra comment list [QUERY_OPTS]            # alias: comments
 ghidra comment get ADDRESS [QUERY_OPTS]
-ghidra comment set ADDRESS TEXT [--comment-type TYPE] [--project P] [--program PROG]
+ghidra comment set ADDRESS TEXT [--comment-type TYPE] [--project P] [--program PROG]   # TYPE: EOL, pre, post, plate
 ghidra comment delete ADDRESS [QUERY_OPTS]
 ```
 
@@ -205,7 +209,7 @@ Note: current bridge expects `comment_type`, but client sends `type`; in practic
 ghidra find string PATTERN [QUERY_OPTS]     # alias: search
 ghidra find bytes HEX [QUERY_OPTS]
 ghidra find function PATTERN [QUERY_OPTS]   # glob patterns
-ghidra find calls FUNCTION [QUERY_OPTS]
+ghidra find calls FUNCTION [QUERY_OPTS]     # call sites that call FUNCTION (its callers)
 ```
 
 ### Graph / Call Graph
@@ -246,11 +250,14 @@ Note: `--count N` NOPs N consecutive instructions starting at ADDRESS. NOP bytes
 ### Script Execution
 
 ```bash
-ghidra script run PATH [--project P] [--program PROG] [-- ARGS...]
-ghidra script python CODE [--project P] [--program PROG]
-ghidra script java CODE [--project P] [--program PROG]
+ghidra script run PATH [--project P] [--program PROG] [-- ARGS...]   # ARGS forwarded to the script
 ghidra script list
 ```
+
+`script run` resolves PATH as a script name in Ghidra's registered script
+directories and forwards any `-- ARGS...` to the script. `script python` /
+`script java` are exposed but always error — the Java bridge does not run inline
+Python or Java; put custom logic in a GhidraScript file and use `script run`.
 
 ### Batch
 

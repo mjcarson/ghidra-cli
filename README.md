@@ -32,7 +32,7 @@ after that reuses the warm Ghidra instance and returns in well under a second.
 - **Search** — find strings, byte patterns, functions, and calls
 - **Binary patching** — patch bytes, NOP instructions (architecture-correct encodings), and export a patched binary
 - **Symbols, comments, memory** — manage symbols, annotate with comments, read/write/search memory
-- **Scripting & batch** — run Ghidra Java/Python scripts (inline or from a file) and execute batches of CLI commands
+- **Scripting & batch** — run GhidraScript files (with forwarded arguments) and execute batches of CLI commands
 - **Flexible output** — human-readable, compact/pretty JSON, CSV/TSV, table, and more
 - **Powerful filtering** — expression-based filters (e.g. `size > 100 AND name ~ 'main'`)
 
@@ -233,7 +233,7 @@ ghidra function list [QUERY_OPTS]                        # aliases: fn, func, fu
 ghidra function get TARGET [QUERY_OPTS]                  # details for one function
 ghidra function decompile TARGET [--with-vars] [--with-params] [QUERY_OPTS]
 ghidra function disasm TARGET [QUERY_OPTS]
-ghidra function calls TARGET [QUERY_OPTS]                # outgoing calls
+ghidra function calls TARGET [QUERY_OPTS]                # call sites that call TARGET (its callers)
 ghidra function xrefs TARGET [QUERY_OPTS]                # incoming references
 ghidra function rename OLD NEW [--project P] [--program PROG]
 ghidra function create ADDRESS [NAME] [--project P] [--program PROG]
@@ -291,7 +291,7 @@ ghidra x-ref list TARGET  [QUERY_OPTS]     # list cross-references
 ```bash
 ghidra type list [QUERY_OPTS]                      # alias: types (results include a "kind" field)
 ghidra type get NAME [QUERY_OPTS]                  # struct fields, enum members, typedef base, kind
-ghidra type create DEFINITION [--project P] [--program PROG]
+ghidra type create NAME [--project P] [--program PROG]               # new empty struct named NAME
 ghidra type apply ADDRESS TYPE_NAME [--project P] [--program PROG]
 ghidra type delete NAME [--project P] [--program PROG]                # alias: rm
 ghidra type rename OLD NEW [--project P] [--program PROG]             # alias: mv
@@ -301,15 +301,17 @@ ghidra type add-field STRUCT --name FIELD --type TYPE [--offset N] [--size N] [-
 ghidra type del-field STRUCT --name FIELD [--project P] [--program PROG]
 ```
 
-Enum `--size` is in bytes (1, 2, 4, or 8; default 4). For `add-field`, omit `--offset` to
-append at the end of the struct.
+`type create` registers a new empty structure with the given name; populate it
+with `add-field` (it does not parse a C struct body). Enum `--size` is in bytes
+(1, 2, 4, or 8; default 4). For `add-field`, omit `--offset` to append at the
+end of the struct.
 
 ### Comment Operations
 
 ```bash
 ghidra comment list [QUERY_OPTS]           # alias: comments
 ghidra comment get ADDRESS [QUERY_OPTS]
-ghidra comment set ADDRESS TEXT [--comment-type TYPE] [--project P] [--program PROG]
+ghidra comment set ADDRESS TEXT [--comment-type TYPE] [--project P] [--program PROG]   # TYPE: EOL, pre, post, plate
 ghidra comment delete ADDRESS [QUERY_OPTS]
 ```
 
@@ -317,10 +319,14 @@ ghidra comment delete ADDRESS [QUERY_OPTS]
 
 ```bash
 ghidra memory map [QUERY_OPTS]             # alias: mem; memory map / blocks
-ghidra memory read ADDRESS SIZE [QUERY_OPTS]
+ghidra memory read ADDRESS SIZE [QUERY_OPTS]                       # ADDRESS = name, 0xADDR, or FUN_<hex>
 ghidra memory write ADDRESS BYTES [--project P] [--program PROG]   # write hex bytes
 ghidra memory search PATTERN [QUERY_OPTS]                          # search for a byte/string pattern
 ```
+
+`memory read` returns the raw `hex` plus a `pointers` array decoded with the
+program's own pointer size and endianness; a window landing on a function entry
+is annotated with the function name.
 
 ### Search / Find
 
@@ -367,11 +373,14 @@ ghidra patch export -o OUTPUT [--project P] [--program PROG]
 ### Script Execution
 
 ```bash
-ghidra script run PATH [--project P] [--program PROG] [-- ARGS...]   # run a Ghidra script file
-ghidra script python CODE [--project P] [--program PROG]            # inline Python
-ghidra script java CODE [--project P] [--program PROG]              # inline Java
+ghidra script run PATH [--project P] [--program PROG] [-- ARGS...]   # run a Ghidra script file (ARGS forwarded to it)
 ghidra script list                                                 # list available scripts
 ```
+
+`script run` resolves PATH as a script name in Ghidra's registered script
+directories and forwards any `-- ARGS...` to the script. The `script python` and
+`script java` subcommands are exposed but always error — the Java bridge does
+not execute inline Python or Java; use a GhidraScript file with `script run`.
 
 ### Batch
 

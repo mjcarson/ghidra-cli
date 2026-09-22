@@ -14,6 +14,7 @@ import ghidra.app.plugin.assembler.Assemblers;
 import ghidra.app.decompiler.DecompInterface;
 import ghidra.app.decompiler.DecompileResults;
 import ghidra.app.cmd.function.ApplyFunctionSignatureCmd;
+import ghidra.app.cmd.function.CreateFunctionCmd;
 import ghidra.program.model.pcode.HighFunction;
 import ghidra.program.model.pcode.HighSymbol;
 import ghidra.program.model.pcode.LocalSymbolMap;
@@ -308,6 +309,19 @@ public class GhidraCliBridge extends GhidraScript {
         return result;
     }
 
+    /**
+     * Escape a string for use inside a double-quoted DOT (Graphviz) label.
+     * Backslashes and double-quotes are escaped, and newlines become "\n" so
+     * demangled/renamed function names with quotes or slashes do not corrupt
+     * the emitted DOT.
+     */
+    private static String escapeDotString(String s) {
+        if (s == null) return "";
+        return s.replace("\\", "\\\\")
+                .replace("\"", "\\\"")
+                .replace("\n", "\\n");
+    }
+
     // --- Decompilation Helpers ---
 
     /**
@@ -487,9 +501,17 @@ public class GhidraCliBridge extends GhidraScript {
             result.add("compiler", JsonNull.INSTANCE);
         }
         result.addProperty("language", currentProgram.getLanguage().toString());
-        result.addProperty("image_base", currentProgram.getImageBase().toString());
-        result.addProperty("min_address", currentProgram.getMinAddress().toString());
-        result.addProperty("max_address", currentProgram.getMaxAddress().toString());
+        // min/max address are null for a program with no memory blocks; emit
+        // JsonNull instead of NPE-ing on .toString().
+        Address imageBase = currentProgram.getImageBase();
+        result.add("image_base", imageBase != null
+            ? new JsonPrimitive(imageBase.toString()) : JsonNull.INSTANCE);
+        Address minAddr = currentProgram.getMinAddress();
+        result.add("min_address", minAddr != null
+            ? new JsonPrimitive(minAddr.toString()) : JsonNull.INSTANCE);
+        Address maxAddr = currentProgram.getMaxAddress();
+        result.add("max_address", maxAddr != null
+            ? new JsonPrimitive(maxAddr.toString()) : JsonNull.INSTANCE);
 
         FunctionManager fm = currentProgram.getFunctionManager();
         result.addProperty("function_count", fm.getFunctionCount());
@@ -736,10 +758,13 @@ public class GhidraCliBridge extends GhidraScript {
 
             int txId = currentProgram.startTransaction("Create function");
             try {
-                Function created = fm.createFunction(functionName, addr, null, SourceType.USER_DEFINED);
-                if (created == null) {
+                CreateFunctionCmd cmd = new CreateFunctionCmd(functionName, addr, null, SourceType.USER_DEFINED);
+                boolean ok = cmd.applyTo(currentProgram, monitor);
+                Function created = currentProgram.getListing().getFunctionAt(addr);
+                if (!ok || created == null) {
                     currentProgram.endTransaction(txId, false);
-                    return errorResult("Failed to create function at " + addr.toString());
+                    return errorResult("Failed to create function at " + addr.toString()
+                        + (cmd.getStatusMsg() != null ? ": " + cmd.getStatusMsg() : ""));
                 }
                 currentProgram.endTransaction(txId, true);
 
@@ -881,7 +906,7 @@ public class GhidraCliBridge extends GhidraScript {
                                     vars.add(varObj);
                                 }
                             }
-                            result.add("variables", vars);
+                            result.add("vars", vars);
                         }
                     }
                 }
@@ -1091,8 +1116,9 @@ public class GhidraCliBridge extends GhidraScript {
         // If address is a function entry point, scan the entire function body
         Function func = fm.getFunctionAt(addr);
         if (func != null) {
-            ghidra.program.model.address.AddressSetView body = func.getBody();
-            ghidra.program.model.address.AddressIterator addrIter = body.getAddresses(true);
+            // Visit only addresses that actually have outgoing references.
+            ghidra.program.model.address.AddressIterator addrIter =
+                refMgr.getReferenceSourceIterator(func.getBody(), true);
             while (addrIter.hasNext()) {
                 Address instrAddr = addrIter.next();
                 Reference[] refs = refMgr.getReferencesFrom(instrAddr);
@@ -1191,8 +1217,9 @@ public class GhidraCliBridge extends GhidraScript {
         // References FROM the target — if it's a function, scan the entire body
         Function func = fm.getFunctionAt(addr);
         if (func != null) {
-            ghidra.program.model.address.AddressSetView body = func.getBody();
-            ghidra.program.model.address.AddressIterator addrIter = body.getAddresses(true);
+            // Visit only addresses that actually have outgoing references.
+            ghidra.program.model.address.AddressIterator addrIter =
+                refMgr.getReferenceSourceIterator(func.getBody(), true);
             while (addrIter.hasNext()) {
                 Address instrAddr = addrIter.next();
                 Reference[] refs = refMgr.getReferencesFrom(instrAddr);
@@ -1689,12 +1716,12 @@ public class GhidraCliBridge extends GhidraScript {
                 }
 
                 TaskMonitor mon = new ConsoleTaskMonitor();
-                // Flush any unsaved changes (e.g. comments added over the bridge) so
-                // packed-database exporters like GZF, which pack the saved program
-                // database, capture the current state rather than the last save.
-                if (currentProgram.isChanged()) {
-                    currentProgram.save("ghidra-cli export", mon);
-                }
+                // These exporters (XML/C/binary/ascii/hex/html) serialize the live
+                // in-memory program object passed to export(), so no save() is
+                // needed. Calling save() here would fail anyway: the bridge runs
+                // inside a long-lived headless transaction and cannot acquire the
+                // exclusive DB lock ("Unable to lock due to active transaction"),
+                // and a freshly analyzed program is always isChanged()==true.
 
                 // Exporter.export returns a boolean success flag; capture it so a
                 // failed export surfaces as an error instead of a silent "success"
@@ -1750,7 +1777,9 @@ public class GhidraCliBridge extends GhidraScript {
                             JsonObject item = new JsonObject();
                             item.addProperty("address", data.getAddress().toString());
                             item.addProperty("value", val);
-                            item.addProperty("length", data.getLength());
+                            // Character count, matching list_strings and the
+                            // documented meaning of the length field.
+                            item.addProperty("length", val.length());
                             results.add(item);
                         }
                     } catch (Exception e) { /* skip */ }
@@ -1767,27 +1796,33 @@ public class GhidraCliBridge extends GhidraScript {
             // without a NUL/non-printable separator (e.g. packed Rust &str literals)
             // can't have their exact boundaries recovered from raw bytes alone, so
             // these results are marked with "source":"memory-scan".
+            boolean truncated = false;
             if (results.size() == 0 && !pattern.isEmpty()) {
                 final int MEM_SCAN_MAX_LEN = 256;
+                final int CAP = 100;
                 Memory memory = currentProgram.getMemory();
                 byte[] searchBytes = pattern.getBytes(java.nio.charset.StandardCharsets.UTF_8);
 
                 Address addr = memory.getMinAddress();
-                while (addr != null && results.size() < 100) {
+                while (addr != null) {
                     Address found = memory.findBytes(addr, searchBytes, null, true, monitor);
                     if (found == null) break;
 
-                    // Walk back to the start of the printable run so the result
-                    // isn't truncated to the match offset (e.g. losing "Hello, ").
-                    Address start = backScanToStringStart(memory, found, MEM_SCAN_MAX_LEN);
-                    String extracted = extractStringAt(memory, start, MEM_SCAN_MAX_LEN);
-                    if (extracted != null && !extracted.isEmpty()) {
-                        JsonObject item = new JsonObject();
-                        item.addProperty("address", start.toString());
-                        item.addProperty("value", extracted);
-                        item.addProperty("length", extracted.length());
-                        item.addProperty("source", "memory-scan");
-                        results.add(item);
+                    if (results.size() < CAP) {
+                        // Walk back to the start of the printable run so the result
+                        // isn't truncated to the match offset (e.g. losing "Hello, ").
+                        Address start = backScanToStringStart(memory, found, MEM_SCAN_MAX_LEN);
+                        String extracted = extractStringAt(memory, start, MEM_SCAN_MAX_LEN);
+                        if (extracted != null && !extracted.isEmpty()) {
+                            JsonObject item = new JsonObject();
+                            item.addProperty("address", start.toString());
+                            item.addProperty("value", extracted);
+                            item.addProperty("length", extracted.length());
+                            item.addProperty("source", "memory-scan");
+                            results.add(item);
+                        }
+                    } else {
+                        truncated = true;
                     }
 
                     // Advance past this match (use the matched pattern length so we
@@ -1799,6 +1834,7 @@ public class GhidraCliBridge extends GhidraScript {
             JsonObject result = new JsonObject();
             result.add("results", results);
             result.addProperty("count", results.size());
+            if (truncated) result.addProperty("truncated", true);
             return result;
         } catch (Exception e) {
             return errorResult("Failed to find strings: " + e.getMessage());
@@ -1859,27 +1895,37 @@ public class GhidraCliBridge extends GhidraScript {
 
         try {
             String hexClean = hexPattern.replace("0x", "").replace(" ", "");
+            if (hexClean.isEmpty() || hexClean.length() % 2 != 0) {
+                return errorResult("Invalid hex pattern (need even-length hex): " + hexPattern);
+            }
             byte[] searchBytes = new byte[hexClean.length() / 2];
             for (int i = 0; i < searchBytes.length; i++) {
                 searchBytes[i] = (byte) Integer.parseInt(hexClean.substring(i * 2, i * 2 + 2), 16);
             }
 
+            final int CAP = 100;
             Memory memory = currentProgram.getMemory();
             JsonArray results = new JsonArray();
+            int total = 0;
 
             Address addr = memory.getMinAddress();
-            while (addr != null && results.size() < 100) {
+            while (addr != null) {
                 Address found = memory.findBytes(addr, searchBytes, null, true, monitor);
                 if (found == null) break;
-                JsonObject item = new JsonObject();
-                item.addProperty("address", found.toString());
-                results.add(item);
+                total++;
+                if (results.size() < CAP) {
+                    JsonObject item = new JsonObject();
+                    item.addProperty("address", found.toString());
+                    results.add(item);
+                }
                 addr = found.add(1);
             }
 
             JsonObject result = new JsonObject();
             result.add("results", results);
             result.addProperty("count", results.size());
+            result.addProperty("total", total);
+            if (total > results.size()) result.addProperty("truncated", true);
             return result;
         } catch (Exception e) {
             return errorResult("Failed to find bytes: " + e.getMessage());
@@ -1955,7 +2001,11 @@ public class GhidraCliBridge extends GhidraScript {
                     Function callerFunc = fm.getFunctionContaining(fromAddr);
                     JsonObject item = new JsonObject();
                     item.addProperty("address", fromAddr.toString());
-                    item.addProperty("caller", callerFunc != null ? callerFunc.getName() : "unknown");
+                    if (callerFunc != null) {
+                        item.addProperty("caller", callerFunc.getName());
+                    } else {
+                        item.add("caller", JsonNull.INSTANCE);
+                    }
                     item.addProperty("type", ref.getReferenceType().toString());
                     results.add(item);
                 }
@@ -3009,12 +3059,13 @@ public class GhidraCliBridge extends GhidraScript {
         int count = 0;
 
         FunctionIterator iter;
+        Address startAddr = null;
         if (after != null && !after.isEmpty()) {
-            Address start = resolveAddress(after);
-            if (start == null) return errorResult("Invalid cursor address: " + after);
+            startAddr = resolveAddress(after);
+            if (startAddr == null) return errorResult("Invalid cursor address: " + after);
             // getFunctions(start, true) starts AT start; the resume function is
             // skipped inside the loop so the cursor is exclusive.
-            iter = fm.getFunctions(start, true);
+            iter = fm.getFunctions(startAddr, true);
         } else {
             iter = fm.getFunctions(true);
         }
@@ -3023,10 +3074,13 @@ public class GhidraCliBridge extends GhidraScript {
         boolean truncated = false;
         while (iter.hasNext()) {
             Function func = iter.next();
-            String funcAddr = func.getEntryPoint().toString();
+            Address funcEntry = func.getEntryPoint();
+            String funcAddr = funcEntry.toString();
 
-            // Exclusive cursor: skip the resume function itself.
-            if (after != null && funcAddr.equals(after)) {
+            // Exclusive cursor: skip the resume function itself. Compare against
+            // the normalized start address so a differently-formatted cursor
+            // (e.g. "0x401000" vs "00401000") still matches.
+            if (startAddr != null && funcEntry.equals(startAddr)) {
                 continue;
             }
 
@@ -3231,7 +3285,7 @@ public class GhidraCliBridge extends GhidraScript {
             for (int i = 0; i < nodes.size(); i++) {
                 JsonObject node = nodes.get(i).getAsJsonObject();
                 String nodeId = node.get("id").getAsString().replace(":", "_");
-                String label = node.get("name").getAsString();
+                String label = escapeDotString(node.get("name").getAsString());
                 sb.append("  \"").append(nodeId).append("\" [label=\"").append(label).append("\"];\n");
             }
 
@@ -3467,10 +3521,13 @@ public class GhidraCliBridge extends GhidraScript {
         }
 
         try {
-            Address addr = currentProgram.getAddressFactory().getAddress(addressStr);
+            Address addr = resolveAddress(addressStr);
             if (addr == null) return errorResult("Invalid address: " + addressStr);
 
             String hexClean = hexData.replace("0x", "").replace(" ", "");
+            if (hexClean.length() % 2 != 0) {
+                return errorResult("Invalid hex data: odd number of hex digits");
+            }
             byte[] patchData = new byte[hexClean.length() / 2];
             for (int i = 0; i < patchData.length; i++) {
                 patchData[i] = (byte) Integer.parseInt(hexClean.substring(i * 2, i * 2 + 2), 16);
@@ -3513,7 +3570,7 @@ public class GhidraCliBridge extends GhidraScript {
         if (count <= 0) count = 1;
 
         try {
-            Address addr = currentProgram.getAddressFactory().getAddress(addressStr);
+            Address addr = resolveAddress(addressStr);
             if (addr == null) return errorResult("Invalid address: " + addressStr);
 
             Listing listing = currentProgram.getListing();
@@ -3545,13 +3602,19 @@ public class GhidraCliBridge extends GhidraScript {
                     + ": no assembler available (" + e.getMessage() + ")");
             }
 
+            // SLEIGH assembler grammars are case-sensitive; some (e.g. x86)
+            // expect the uppercase mnemonic. Try "NOP" first, then "nop".
             byte[] nop;
             try {
-                nop = asm.assembleLine(addr, "nop");
-            } catch (Exception e) {
-                return errorResult("Cannot synthesize a NOP for processor "
-                    + currentProgram.getLanguage().getProcessor()
-                    + ": assembler produced no 'nop' encoding (" + e.getMessage() + ")");
+                nop = asm.assembleLine(addr, "NOP");
+            } catch (Exception upper) {
+                try {
+                    nop = asm.assembleLine(addr, "nop");
+                } catch (Exception lower) {
+                    return errorResult("Cannot synthesize a NOP for processor "
+                        + currentProgram.getLanguage().getProcessor()
+                        + ": assembler produced no 'nop' encoding (" + lower.getMessage() + ")");
+                }
             }
             if (nop == null || nop.length == 0) {
                 return errorResult("Cannot synthesize a NOP for processor "
@@ -3631,7 +3694,12 @@ public class GhidraCliBridge extends GhidraScript {
 
             File outputFile = new File(outputPath);
             TaskMonitor mon = new ConsoleTaskMonitor();
-            exportMethod.invoke(exporter, outputFile, currentProgram, null, mon);
+            Object ret = exportMethod.invoke(exporter, outputFile, currentProgram, null, mon);
+            // Exporter.export returns a boolean; false means the export failed
+            // and no usable file was written.
+            if (ret instanceof Boolean && !((Boolean) ret)) {
+                return errorResult("Failed to export binary to " + outputPath);
+            }
 
             JsonObject result = new JsonObject();
             result.addProperty("status", "exported");
@@ -3795,8 +3863,19 @@ public class GhidraCliBridge extends GhidraScript {
             File scriptFile = new File(scriptPath);
             if (!scriptFile.exists()) return errorResult("Script not found: " + scriptPath);
 
-            // Use GhidraScript's runScript method
-            runScript(scriptPath);
+            // Forward any script arguments from the `args` wire key so they
+            // reach the script via GhidraScript.getScriptArgs().
+            String[] scriptArgs = new String[0];
+            if (args != null && args.has("args") && args.get("args").isJsonArray()) {
+                JsonArray argsArr = args.getAsJsonArray("args");
+                scriptArgs = new String[argsArr.size()];
+                for (int i = 0; i < argsArr.size(); i++) {
+                    scriptArgs[i] = argsArr.get(i).getAsString();
+                }
+            }
+
+            // Use GhidraScript's runScript method, honoring script arguments.
+            runScript(scriptPath, scriptArgs);
 
             JsonObject result = new JsonObject();
             result.addProperty("status", "executed");
@@ -3860,6 +3939,8 @@ public class GhidraCliBridge extends GhidraScript {
     // --- Memory Read Handler ---
 
     private JsonObject handleReadMemory(JsonObject args) {
+        if (currentProgram == null) return errorResult("No program loaded");
+
         String addrStr = getArgString(args, "address");
         if (addrStr == null) return errorResult("Address required");
 
@@ -3870,17 +3951,13 @@ public class GhidraCliBridge extends GhidraScript {
 
         try {
             ghidra.program.model.mem.Memory mem = currentProgram.getMemory();
-            ghidra.program.model.address.AddressFactory af = currentProgram.getAddressFactory();
 
-            // Parse address
-            long addrLong;
-            if (addrStr.startsWith("0x") || addrStr.startsWith("0X")) {
-                addrLong = Long.parseUnsignedLong(addrStr.substring(2), 16);
-            } else {
-                addrLong = Long.parseUnsignedLong(addrStr, 16);
+            // Resolve the base with the canonical parser so symbol names,
+            // FUN_<hex>, named-hex, and non-default address spaces all work.
+            Address baseAddr = resolveAddress(addrStr);
+            if (baseAddr == null) {
+                return errorResult("Invalid address: " + addrStr);
             }
-
-            ghidra.program.model.address.Address baseAddr = af.getDefaultAddressSpace().getAddress(addrLong);
 
             // Read bytes
             byte[] bytes = new byte[size];
@@ -3892,32 +3969,47 @@ public class GhidraCliBridge extends GhidraScript {
                 hexStr.append(String.format("%02x", bytes[i] & 0xFF));
             }
 
-            // Also interpret as array of 8-byte pointers
+            // Interpret as an array of pointers using the program's real pointer
+            // size and endianness, so 32-bit and big-endian programs decode
+            // correctly rather than assuming 8-byte little-endian.
+            int ptrSize = currentProgram.getDefaultPointerSize();
+            if (ptrSize <= 0 || ptrSize > 8) ptrSize = 8;
+            boolean bigEndian = currentProgram.getLanguage().isBigEndian();
+
             JsonArray pointers = new JsonArray();
-            for (int i = 0; i + 7 < bytesRead; i += 8) {
+            for (int i = 0; i + ptrSize <= bytesRead; i += ptrSize) {
                 long val = 0;
-                for (int j = 0; j < 8; j++) {
-                    val |= ((long)(bytes[i+j] & 0xFF)) << (8*j);
+                for (int j = 0; j < ptrSize; j++) {
+                    int shift = bigEndian ? (8 * (ptrSize - 1 - j)) : (8 * j);
+                    val |= ((long)(bytes[i + j] & 0xFF)) << shift;
                 }
+                Address ptrAddr = baseAddr.add(i);
                 JsonObject ptrObj = new JsonObject();
                 ptrObj.addProperty("offset", i);
-                ptrObj.addProperty("address", String.format("0x%08x", addrLong + i));
-                ptrObj.addProperty("value", String.format("0x%016x", val));
+                ptrObj.addProperty("address", ptrAddr.toString());
+                ptrObj.addProperty("value", String.format("0x%0" + (ptrSize * 2) + "x", val));
 
-                // Check if value looks like a code address
-                if (val >= 0x00401000L && val <= 0x05bb99ffL) {
-                    ghidra.program.model.address.Address funcAddr = af.getDefaultAddressSpace().getAddress(val);
-                    ghidra.program.model.listing.Function func = currentProgram.getFunctionManager().getFunctionAt(funcAddr);
-                    if (func != null) {
-                        ptrObj.addProperty("function", func.getName());
+                // Annotate the value with a function name when it points at a
+                // real function entry, guarded by memory.contains so it works
+                // for any architecture and image base.
+                try {
+                    Address funcAddr = baseAddr.getNewAddress(val);
+                    if (mem.contains(funcAddr)) {
+                        ghidra.program.model.listing.Function func =
+                            currentProgram.getFunctionManager().getFunctionAt(funcAddr);
+                        if (func != null) {
+                            ptrObj.addProperty("function", func.getName());
+                        }
                     }
+                } catch (Exception ignore) {
+                    // value is not a representable address in this space
                 }
 
                 pointers.add(ptrObj);
             }
 
             JsonObject result = new JsonObject();
-            result.addProperty("address", String.format("0x%08x", addrLong));
+            result.addProperty("address", baseAddr.toString());
             result.addProperty("size", bytesRead);
             result.addProperty("hex", hexStr.toString());
             result.add("pointers", pointers);

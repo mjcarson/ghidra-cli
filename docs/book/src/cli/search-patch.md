@@ -14,8 +14,17 @@ ghidra find calls <target>         # find call sites for a target
 
 Each command is a thin pass-through over a Ghidra primitive: `find bytes` and
 `find string` use `Memory.findBytes`, `find function` iterates the function
-manager by name pattern, and `find calls` returns the call-site references to a
-target.
+manager by name pattern, and `find calls` returns the call-site references that
+call a target (its callers).
+
+`find bytes` takes an even-length, all-hex pattern (spaces and `0x` prefixes are
+stripped); an odd number of hex digits is rejected with a clear error. Both
+`find bytes` and `find string` cap the returned `results` at 100 and set
+`truncated: true` when more matches exist. `find bytes` also reports the `total`
+match count, so a partial result is always distinguishable from a complete one.
+
+`find string` reports each match's `length` as a character count, matching
+`strings list`.
 
 ## Patch
 
@@ -28,7 +37,10 @@ ghidra patch nop <address> [--count N]      # replace instruction(s) with NOPs
 ghidra patch export -o <output>             # write the patched program to a file
 ```
 
-`patch bytes` writes raw hex at the address. `patch nop` replaces the
+`patch bytes` writes raw hex at the address (an odd number of hex digits is
+rejected). Both `patch bytes` and `patch nop` resolve the address through the
+bridge's `resolveAddress()`, so a symbol name, `FUN_<hex>`, or named-hex form
+works just as it does for `disasm`/`decompile`. `patch nop` replaces the
 instruction at the address — or, with `--count N`, `N` consecutive instructions
 starting there — with NOPs. The NOP bytes are assembled for the program's own
 language via Ghidra's assembler, so the encoding is correct for the target

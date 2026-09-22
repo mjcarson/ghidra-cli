@@ -9,7 +9,7 @@ positionally or via `--target` (see [Command Overview](./overview.md)).
 ```bash
 ghidra function list [--filter EXPR] [--sort FIELD] [--limit N] [-o FMT]
 ghidra function get <target>          # details (alias: show, detail)
-ghidra function calls <target>        # functions this one calls
+ghidra function calls <target>        # call sites that call this function (its callers)
 ghidra function xrefs <target>        # references to this function
 ```
 

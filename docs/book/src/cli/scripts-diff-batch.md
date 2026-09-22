@@ -6,15 +6,19 @@ The `script` group (alias `scripts`) runs Ghidra scripts and inline code inside
 the bridge's JVM:
 
 ```bash
-ghidra script run <script_path> [args...]   # run a GhidraScript file
-ghidra script python <code>                 # run inline Python (Jython/PyGhidra)
-ghidra script java <code>                   # run inline Java
-ghidra script list                          # list available scripts
+ghidra script run <script_path> [-- args...]   # run a GhidraScript file
+ghidra script list                             # list available scripts
 ```
 
-Scripts execute in the same warm JVM as the bridge, with access to the current
-program. Inline `python`/`java` are convenient for one-off logic the built-in
-commands don't cover.
+`script run` executes a GhidraScript in the same warm JVM as the bridge, with
+access to the current program. Any arguments after `--` are forwarded to the
+script (reachable via `GhidraScript.getScriptArgs()`). The path is resolved as a
+script name against Ghidra's registered script directories, so the script must
+live in one of those directories.
+
+`ghidra script python` and `ghidra script java` are accepted as commands but
+return an error: the Java bridge does not execute inline Python or Java. Use a
+`GhidraScript` file with `script run` for custom logic.
 
 ## Diff
 

@@ -47,6 +47,15 @@ ghidra memory search <pattern>          # search memory for a byte/string patter
 initialized/loaded flags (see the [Data Models](../library/models.md)
 `MemoryBlock`).
 
+`memory read` resolves its `<address>` through the bridge's `resolveAddress()`,
+so a symbol name, `FUN_<hex>`, or named-hex form works alongside a raw hex
+address. It returns the raw `hex` bytes plus a `pointers` array that
+reinterprets the bytes as pointer-sized windows using the program's own default
+pointer size and endianness (so 32-bit and big-endian programs decode
+correctly). A window whose value lands on a real function entry (guarded by the
+program's memory map, for any architecture and image base) is annotated with the
+`function` name.
+
 `memory write` writes raw hex bytes at an address (clearing any code units in
 the span first) via Ghidra's `Memory.setBytes`. `memory search` scans program
 memory with `Memory.findBytes`: an even-length, all-hex `<pattern>` is matched

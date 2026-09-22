@@ -30,6 +30,33 @@ exists.
   bound only on the `query` command's arguments, so they default `ghidra query`
   specifically, not every command. Use `set-default` or the config fields for a
   global default.
+- **`graph callers` / `graph callees` `--depth 0` means unbounded** — a depth of
+  `0` disables the depth limit and traverses the whole reachable call tree
+  (bounded only by the visited set), rather than performing zero traversal. The
+  default depth is `1`.
+- **`graph calls` `total_functions` counts externals** — the pagination
+  denominator (`total_functions`) is the program's full function count
+  *including* external/imported functions, but the paged results iterate only
+  non-external functions. A client that pages until the accumulated node count
+  equals `total_functions` will never reach it; page until `next_cursor` is
+  absent instead.
+- **`import --program <name>`** — the requested name is echoed in the response
+  but the imported `DomainFile` is named from the source binary by
+  `AutoImporter`; a subsequent `--program <name>` open resolves against the
+  binary-derived name, not the requested one.
+- **`type create` makes an empty struct** — the argument is the new structure's
+  name, not a C definition; fields are added with `type add-field`. A C-style
+  `struct { ... }` body is not parsed.
+- **`comment set` types** — only `EOL`, `PRE`, `POST`, and `PLATE` are accepted;
+  `REPEATABLE` is not supported.
+- **Inline `script python` / `script java`** — exposed as commands but always
+  return an error; the Java bridge does not execute inline Python or Java. Use a
+  `GhidraScript` file with `script run`.
+- **`program export --format json` in the library** — the CLI prints the JSON
+  program-info payload, but the typed `Programs::export` facade expects an
+  export-result envelope with a `status` field, so the `json`/no-output path is
+  not consumable through the typed library method. File-based exports report the
+  written path under an `output` key.
 
 ## Analysis / target coverage
 

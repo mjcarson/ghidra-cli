@@ -6,7 +6,7 @@
 
 use std::sync::Arc;
 
-use anyhow::Result;
+use anyhow::{anyhow, Result};
 use serde_json::json;
 use tracing::instrument;
 
@@ -61,7 +61,11 @@ impl Symbols {
             .inner
             .send("symbol_get", Some(json!({"name": name})))
             .await?;
-        extract_obj(value)
+        // The bridge always wraps matches in a "symbols" envelope; unwrap the first.
+        extract_list::<Symbol>(value, "symbols")?
+            .into_iter()
+            .next()
+            .ok_or_else(|| anyhow!("Symbol not found: {name}"))
     }
 
     /// Create a label symbol at an address.
@@ -141,6 +145,39 @@ mod tests {
         assert_eq!(symbols.len(), 1);
         // the `type` wire key must land on `symbol_type`
         assert_eq!(symbols[0].symbol_type, "Function");
+    }
+
+    /// `get` unwraps the first entry of the `symbols` envelope the bridge
+    /// always returns (it never emits a bare Symbol object).
+    #[test]
+    fn get_unwraps_symbols_envelope() {
+        let payload = json!({
+            "symbols": [{
+                "name": "main",
+                "address": "00401000",
+                "type": "Function",
+                "source": "USER_DEFINED"
+            }]
+        });
+        // mirror the decode path in `get`
+        let first = extract_list::<Symbol>(payload, "symbols")
+            .unwrap()
+            .into_iter()
+            .next()
+            .unwrap();
+        assert_eq!(first.name, "main");
+        assert_eq!(first.symbol_type, "Function");
+    }
+
+    /// An empty `symbols` envelope yields no symbol to unwrap.
+    #[test]
+    fn get_empty_envelope_is_none() {
+        let payload = json!({"symbols": []});
+        let first = extract_list::<Symbol>(payload, "symbols")
+            .unwrap()
+            .into_iter()
+            .next();
+        assert!(first.is_none());
     }
 
     /// The handle constructs and clones cheaply.

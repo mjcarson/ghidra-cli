@@ -23,8 +23,11 @@ ghidra graph callees <target> [--depth D]   # what this function calls
 ghidra graph export FORMAT                  # export the graph (e.g. dot, json)
 ```
 
-`--depth` bounds how many levels of callers/callees to traverse. `graph export`
-takes a format such as `dot` (Graphviz) or `json` for downstream tooling.
+`--depth` bounds how many levels of callers/callees to traverse (default 1); a
+depth of `0` disables the limit and traverses the entire reachable tree. `graph
+export` takes a format such as `dot` (Graphviz) or `json` for downstream
+tooling; the DOT writer escapes function-name labels, so demangled names
+containing quotes or backslashes produce valid DOT.
 
 Combine with formatting for readable output:
 

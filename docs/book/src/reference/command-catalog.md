@@ -34,7 +34,7 @@ wrappers over these.
 | `get_function` | Function details. |
 | `decompile` | Decompile a function. |
 | `disasm` | Disassemble. |
-| `find_calls` | Call sites for a target. |
+| `find_calls` | Call sites that call a target (its callers). |
 | `create_function` | Create a function. |
 | `delete_function` | Delete a function. |
 | `rename_function` | Rename a function. |
@@ -95,8 +95,8 @@ wrappers over these.
 
 | Bridge command | Purpose |
 |----------------|---------|
-| `find_string` | Find a string. |
-| `find_bytes` | Find a byte pattern. |
+| `find_string` | Find a string (results capped at 100, sets `truncated`). |
+| `find_bytes` | Find a byte pattern (even-length hex; reports `total`, capped `results`, `truncated`). |
 | `find_function` | Find functions by pattern. |
 | `patch_bytes` | Overwrite bytes. |
 | `patch_nop` | NOP instruction(s); NOP bytes assembled for the program's language. |
@@ -108,9 +108,9 @@ wrappers over these.
 
 | Bridge command | Purpose |
 |----------------|---------|
-| `script_run` | Run a GhidraScript file. |
-| `script_python` | Run inline Python. |
-| `script_java` | Run inline Java. |
+| `script_run` | Run a GhidraScript file (forwards the `args` array to the script). |
+| `script_python` | Accepted but always errors — inline Python is not run in bridge mode. |
+| `script_java` | Accepted but always errors — inline Java is not run in bridge mode. |
 | `script_list` | List available scripts. |
 | `batch` | Batch execution (also driven CLI-side). |
 

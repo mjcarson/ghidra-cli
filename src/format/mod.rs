@@ -355,7 +355,7 @@ fn format_full<T: Serialize>(data: &[T]) -> Result<String> {
                             }
                         }
                     }
-                    if let Some(JsonValue::Array(vars)) = map.get("variables") {
+                    if let Some(JsonValue::Array(vars)) = map.get("vars") {
                         if !vars.is_empty() {
                             result.push_str("\nVariables:\n");
                             for v in vars {

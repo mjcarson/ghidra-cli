@@ -11,7 +11,9 @@ handles bridge startup automatically across three cases (already-running bridge,
 existing project, brand-new project) so it never hangs — see
 [Bridge Lifecycle](../architecture/lifecycle.md).
 
-- `--program <name>` — name the imported program (otherwise Ghidra derives one).
+- `--program <name>` — echoed in the response, but the imported program is named
+  from the source binary by Ghidra's `AutoImporter`; see
+  [Known Limitations](../reference/limitations.md).
 - `--no-analyze` — import without running analysis (analyze later with
   `ghidra analyze`).
 

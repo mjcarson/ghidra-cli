@@ -87,12 +87,12 @@ mod tests {
     /// A `patch_bytes` payload decodes into a [`PatchResult`].
     #[test]
     fn decodes_patch_result() {
-        // a representative bridge `patch_bytes` payload
+        // a representative bridge `patch_bytes` payload: the bridge emits the
+        // byte count under the `bytes` key, which PatchResult aliases.
         let payload = json!({
             "status": "patched",
             "address": "00401000",
-            "bytes_written": 2,
-            "original_bytes": "7400"
+            "bytes": 2
         });
         // decode via the exact path the `bytes`/`nop` methods use
         let patch: PatchResult = extract_obj(payload).unwrap();

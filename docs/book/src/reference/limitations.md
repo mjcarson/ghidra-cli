@@ -7,14 +7,6 @@ exists.
 
 ## Command / runtime nuances
 
-- **Filter DSL — `IN`, `EXISTS`/`EMPTY`/`NULL`, and `AND`/`OR` precedence** — the
-  filter grammar accepts these forms, but the parser does not yet handle them:
-  `field IN [..]` and `field EXISTS|EMPTY|NULL` fail to parse, and `AND`/`OR` are
-  combined strictly left-to-right rather than binding `AND` tighter than `OR`, so
-  a mixed expression like `a OR b AND c` groups as `(a OR b) AND c`. Basic
-  comparisons and the string operators (`~`, `^`, `$`, `=~`) work. A parser
-  rework (descend into the wrapper grammar nodes; adopt precedence-aware parsing)
-  is the scheduled next task.
 - **`diff programs` / diff `--format`** — `diff programs` requires `<program1>` to
   be the currently-loaded program (the bridge opens `<program2>` from the project
   to compare against it). Both programs are held open for the diff, so peak memory

@@ -111,4 +111,50 @@ mod tests {
         let filter = Filter::parse("name=test AND size>100").unwrap();
         assert!(matches!(filter.expr, FilterExpr::Logical { .. }));
     }
+
+    // End-to-end parse + evaluate coverage for the operators whose parsing was
+    // previously broken (IN, EXISTS/EMPTY/NULL) and for AND/OR precedence.
+
+    #[test]
+    fn test_in_operator_end_to_end() {
+        let f = Filter::parse("name IN [\"main\", \"init\"]").unwrap();
+        assert!(f.evaluate(&serde_json::json!({"name": "main"})).unwrap());
+        assert!(!f.evaluate(&serde_json::json!({"name": "other"})).unwrap());
+    }
+
+    #[test]
+    fn test_exists_end_to_end() {
+        let f = Filter::parse("signature EXISTS").unwrap();
+        assert!(f
+            .evaluate(&serde_json::json!({"signature": "int f()"}))
+            .unwrap());
+        assert!(!f.evaluate(&serde_json::json!({"name": "f"})).unwrap());
+    }
+
+    #[test]
+    fn test_null_and_empty_end_to_end() {
+        let null = Filter::parse("ns NULL").unwrap();
+        assert!(null.evaluate(&serde_json::json!({"ns": null})).unwrap());
+        assert!(null.evaluate(&serde_json::json!({"name": "x"})).unwrap()); // missing => null
+
+        let empty = Filter::parse("comment EMPTY").unwrap();
+        assert!(empty.evaluate(&serde_json::json!({"comment": ""})).unwrap());
+        assert!(!empty
+            .evaluate(&serde_json::json!({"comment": "hi"}))
+            .unwrap());
+    }
+
+    /// `a OR b AND c` must evaluate as `a OR (b AND c)`. With a=true, b=false the
+    /// whole expression is true only because of the top-level OR — a
+    /// left-to-right `(a OR b) AND c` grouping with c=false would wrongly yield
+    /// false.
+    #[test]
+    fn test_precedence_changes_evaluation() {
+        let f = Filter::parse("a=1 OR b=1 AND c=1").unwrap();
+        let data = serde_json::json!({"a": 1, "b": 0, "c": 0});
+        assert!(
+            f.evaluate(&data).unwrap(),
+            "a=1 satisfies the OR regardless of the AND group"
+        );
+    }
 }

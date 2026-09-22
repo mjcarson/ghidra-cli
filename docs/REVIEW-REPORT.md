@@ -8,7 +8,7 @@ _Full-codebase review of the Rust CLI + async library that drives Ghidra headles
 
 The codebase is in **good overall health**. The bridge lifecycle (process-tree handling, liveness-aware readiness), the IPC envelope, the CLI surface, and the ~69 Java bridge handlers are largely consistent with each other and with the docs. The output-format precedence chain is well-reasoned. Most defects are localized correctness bugs and test-coverage gaps rather than architectural problems.
 
-The destructive `bridge status` (deleting discovery files of a live-but-busy JVM) was fixed in the review pass. A subsequent **pass-through purification pass** (see §0 below) then removed the heuristic analysis wrappers and closed several of the items this review had left open — including implementing `memory write` / `memory search`, replacing the `diff programs` stub with Ghidra's native engine, giving `diff functions` a real line-level diff, and fixing `patch nop` to emit architecture-correct NOPs. The most significant issue **still open** after both passes is the **filter DSL parser** (`IN`, `EXISTS`/`EMPTY`/`NULL`, and `AND`/`OR` precedence do not parse/bind correctly) — scheduled as the next task.
+The destructive `bridge status` (deleting discovery files of a live-but-busy JVM) was fixed in the review pass. A subsequent **pass-through purification pass** (see §0 below) then removed the heuristic analysis wrappers and closed several of the items this review had left open — including implementing `memory write` / `memory search`, replacing the `diff programs` stub with Ghidra's native engine, giving `diff functions` a real line-level diff, and fixing `patch nop` to emit architecture-correct NOPs. A follow-up **filter-DSL pass** then repaired the parser so `IN`, `EXISTS`/`EMPTY`/`NULL`, and `AND`/`OR` precedence all work (see §0.1). The remaining open items are lower-severity polish (numeric-vs-address comparison, the unused `--detach`/diff `--format` flags, the decompile-timeout ceiling) — see §6.
 
 > **Reading order:** §0 (Purification Pass) reflects the *current* state and supersedes any item below it that it marks resolved. §1–§7 are the original review findings, preserved for traceability.
 
@@ -59,10 +59,35 @@ _A follow-up pass made the tool a thinner pass-through over real Ghidra APIs: it
 
 | Item | Reason |
 |------|--------|
-| **Filter DSL parser rework** (`IN`, `EXISTS`/`EMPTY`/`NULL`, `AND`/`OR` precedence) | Out of scope for the Ghidra-pass-through pass; it is pure Rust-side parser work. **Scheduled as the next task.** Documented in `docs/book/src/reference/limitations.md`. |
+| **Filter DSL parser rework** (`IN`, `EXISTS`/`EMPTY`/`NULL`, `AND`/`OR` precedence) | **RESOLVED in the follow-up filter-DSL pass — see §0.1.** |
 | **`graph_callers` / `graph_callees` cursor pagination** | Big lift: these are recursive DAG traversals carrying a visited-set + frontier that cannot be encoded in a stateless keyset token without session state. They already bound by depth + visited-set (no silent truncation), so left as-is for a future stage. Only `graph_calls`/`graph_export` received the cursor. |
 | **`diff functions` semantic (non-textual) diff** | A line-level textual diff flags decompiler-renamed variables (`iVar1` vs `iVar2`) as changes. True semantic matching needs CodeCompare's data-flow pinning — a large effort that would reimplement analysis. Left as textual LCS; noted for a possible future higher-fidelity path. |
 | **diff `--format` flag** | The `--format` flag on `diff programs`/`diff functions` is still accepted but not applied to the diff output (carried over from the review; unchanged this pass). |
+
+---
+
+## 0.1 Filter-DSL Pass (parser repair)
+
+_A focused pass repaired the filter-expression parser (`src/filter/parser.rs`). The grammar and the evaluator already supported these forms; only the parser failed to populate the AST. `cargo build` + `cargo fmt` clean; **55/55 lib+bin unit tests pass** (+10 over the purification pass)._
+
+- **`IN` lists now parse** — `parse_comparison` descends into the `in_check`
+  wrapper node to extract the nested `field` and each `value_list` value, so
+  `name IN ["main","init"]` and `size IN [10, 0x30]` build a `FilterExpr::In`
+  (previously errored `"Missing field"`).
+- **`EXISTS`/`EMPTY`/`NULL` now parse** — the `existence_check` arm descends for
+  the nested `field` and reads the keyword from the node's trailing token, so
+  `signature EXISTS` / `comment EMPTY` / `ns NULL` build a `FilterExpr::Exists`
+  (previously errored `"Unknown existence check"`).
+- **`AND`/`OR` precedence fixed** — `parse_logical_expr` now folds each run of
+  `AND`-connected terms into an `And` group and combines groups with `OR`, so
+  `AND` binds tighter than `OR`: `a OR b AND c` → `a OR (b AND c)` and
+  `a AND b OR c AND d` → `(a AND b) OR (c AND d)` (previously a left-to-right
+  fold that mis-grouped as `(a OR b) AND c`).
+- **Tests:** 7 parser tests (IN with strings/numbers, the three existence
+  checks, `AND`-binds-tighter, both-sides grouping, flat AND chain) and 4
+  end-to-end `Filter::parse` + `evaluate` tests (including one that fails under
+  the old left-to-right grouping). The stale `IN`/`EXISTS`/`NULL` entry was
+  removed from `docs/book/src/reference/limitations.md`.
 
 ---
 
@@ -139,7 +164,7 @@ _A follow-up pass made the tool a thinner pass-through over real Ghidra APIs: it
 | Medium | `main.rs` `resolve_output_format()` / `switch_program_if_needed()` / `bridge_start_mode()` not integration-testable | Private binary-crate helpers, unreachable from `tests/`. Inline unit tests added instead. |
 | Low | `GhidraClient::project_exists()` / `create_project()` sibling-artifact fix not integration-tested | `GhidraClient` not re-exported via `lib.rs`; exporting is an API-surface change deferred by policy. |
 | Low | `start_bridge()` non-UTF-8 `OsStr` path fix | Would need launching analyzeHeadless with a non-UTF-8 path; not portable as an integration test. |
-| **High** | Filter DSL `IN` / `EXISTS` / `EMPTY` / `NULL` / precedence — **no fix, no test** | Parser correctness rework deferred (see §6). These remain fully broken and untested. |
+| ~~High~~ **RESOLVED (§0.1)** | Filter DSL `IN` / `EXISTS` / `EMPTY` / `NULL` / precedence — parser repaired and covered by parser + end-to-end tests. |
 
 ---
 
@@ -162,9 +187,9 @@ Prioritized. Everything below was **deferred by the fixers** (non-auto-fixable: 
 | Severity | Area | File:Line | Issue | Suggested action |
 |----------|------|-----------|-------|------------------|
 | ~~High~~ **RESOLVED (§0)** | IPC / CLI | `GhidraCliBridge.java` | `memory write` / `memory search` had no bridge handler → "Unknown command". | **Done in the purification pass:** `handleWriteMemory` (`Memory.setBytes`) and `handleSearchMemory` (`Memory.findBytes`, with `total`/`truncated`) implemented; both are now working pass-throughs. |
-| **High** | Filter | `src/filter/parser.rs:177` | `IN` operator cannot parse (`parse_comparison` doesn't descend into `in_check`) — documented in SKILL.md but 100% non-functional. | Descend into `in_check.into_inner()` to extract nested `field`/`value_list`; add end-to-end tests. Parser structural rework. |
-| **High** | Filter | `src/filter/parser.rs:163` | `EXISTS`/`EMPTY`/`NULL` cannot parse (existence_check node span matched against literals). Documented but non-functional. | Iterate `existence_check` inner pairs to pull nested `field` + keyword; build `FilterExpr::Exists`; add tests. |
-| Medium | Filter | `src/filter/parser.rs:66` | AND/OR combined strictly left-to-right; `a OR b AND c` mis-parses. Flagged with a TODO in-code. | Group AND-terms first then OR (or use pest `PrattParser`); assert tree shape in tests. |
+| ~~High~~ **RESOLVED (§0.1)** | Filter | `src/filter/parser.rs` | `IN` operator now parses — `parse_comparison` descends into `in_check` for the nested field + value_list; end-to-end tests added. | Done. |
+| ~~High~~ **RESOLVED (§0.1)** | Filter | `src/filter/parser.rs` | `EXISTS`/`EMPTY`/`NULL` now parse — the `existence_check` arm pulls the nested field + keyword; tests added. | Done. |
+| ~~Medium~~ **RESOLVED (§0.1)** | Filter | `src/filter/parser.rs` | AND/OR precedence fixed — AND now binds tighter than OR (`a OR b AND c` → `a OR (b AND c)`); tree-shape + evaluation tests added. | Done. |
 | Medium | Filter | `src/filter/evaluator.rs:51` | Numeric/hex comparison vs address-like string fields silently returns false (e.g. `address=0x401000`). | Parse string field as hex/number when RHS is Hex/Integer, or emit an error instead of silent false. |
 | Medium | IPC / timeout | `src/ipc/client.rs:61,166` | Decompile/diff capped by fixed 300s client read timeout; `GHIDRA_CLI_DECOMPILE_TIMEOUT>300` has no effect. | Derive client read ceiling from the env var (+headroom) for decompile/diff/set_var_type, or route via `send_command_with_timeout`. |
 | Medium | IPC / error | `GhidraCliBridge.java:1293` | `handleImport()` reports success even when reflective save throws (warning only to stderr, not in JSON). | Track whether ≥1 program actually saved; return `errorResult(...)` if the save path throws or saves nothing. |
@@ -197,14 +222,13 @@ _Note: `find_headless_script` "support" join and the output-format precedence en
 
 ## 7. Suggested Next Steps
 
-1. **Repair the filter DSL parser** (NEXT, scheduled) — `IN`, `EXISTS`/`EMPTY`/`NULL`, and AND/OR precedence are documented features that don't parse/bind correctly; a focused parser pass (descend into wrapper nodes + adopt `PrattParser` for precedence) resolves them. Add end-to-end tests.
-2. **Fix numeric-vs-address filtering** (`evaluator.rs:51`) so `address=0x401000` works, since address fields are the most common filter target.
-3. **Resolve the two dropped CLI flags** (`--detach`, diff `--format`) — quick wins that remove silent no-ops; decide implement vs. remove.
-4. **Derive the decompile/diff client read timeout from `GHIDRA_CLI_DECOMPILE_TIMEOUT`** so the documented env var actually takes effect above 300s.
-5. **Consider `graph_callers`/`graph_callees` pagination** (see §0 deferred) for a future stage, and a higher-fidelity semantic `diff functions` if textual-LCS noise proves limiting.
+1. **Fix numeric-vs-address filtering** (`evaluator.rs:51`) so `address=0x401000` works, since address fields are the most common filter target. (The filter DSL parser itself — `IN`, `EXISTS`/`EMPTY`/`NULL`, precedence — was repaired in §0.1.)
+2. **Resolve the two dropped CLI flags** (`--detach`, diff `--format`) — quick wins that remove silent no-ops; decide implement vs. remove.
+3. **Derive the decompile/diff client read timeout from `GHIDRA_CLI_DECOMPILE_TIMEOUT`** so the documented env var actually takes effect above 300s.
+4. **Consider `graph_callers`/`graph_callees` pagination** (see §0 deferred) for a future stage, and a higher-fidelity semantic `diff functions` if textual-LCS noise proves limiting.
+5. **Consider exporting `GhidraClient` (and format/filter helpers) for integration testing**, or accept the inline unit tests as the coverage boundary — currently several fixes are only unit-tested in-crate.
 
 _The purification pass (§0) already resolved the previously-highest item (`memory write`/`memory search`) and dropped the `patch nop --count`, `comment --comment-type`, and heuristic-command entries from `limitations.md`._
-7. **Consider exporting `GhidraClient` (and format/filter helpers) for integration testing**, or accept the inline unit tests as the coverage boundary — currently several fixes are only unit-tested in-crate.
 
 ---
 

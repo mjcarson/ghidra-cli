@@ -197,11 +197,9 @@ fn extract_project_from_command(command: &Commands) -> Option<String> {
             cli::FindCommands::Bytes(args) => args.options.project.clone(),
             cli::FindCommands::Function(args) => args.options.project.clone(),
             cli::FindCommands::Calls(args) => args.options.project.clone(),
-            cli::FindCommands::Crypto(opts) => opts.project.clone(),
-            cli::FindCommands::Interesting(opts) => opts.project.clone(),
         },
         Commands::Graph(cmd) => match cmd {
-            cli::GraphCommands::Calls(opts) => opts.project.clone(),
+            cli::GraphCommands::Calls(args) => args.options.project.clone(),
             cli::GraphCommands::Callers(args) => args.options.project.clone(),
             cli::GraphCommands::Callees(args) => args.options.project.clone(),
             cli::GraphCommands::Export(args) => args.options.project.clone(),
@@ -312,11 +310,9 @@ fn extract_program_from_command(command: &Commands) -> Option<String> {
             cli::FindCommands::Bytes(args) => args.options.program.clone(),
             cli::FindCommands::Function(args) => args.options.program.clone(),
             cli::FindCommands::Calls(args) => args.options.program.clone(),
-            cli::FindCommands::Crypto(opts) => opts.program.clone(),
-            cli::FindCommands::Interesting(opts) => opts.program.clone(),
         },
         Commands::Graph(cmd) => match cmd {
-            cli::GraphCommands::Calls(opts) => opts.program.clone(),
+            cli::GraphCommands::Calls(args) => args.options.program.clone(),
             cli::GraphCommands::Callers(args) => args.options.program.clone(),
             cli::GraphCommands::Callees(args) => args.options.program.clone(),
             cli::GraphCommands::Export(args) => args.options.program.clone(),
@@ -438,7 +434,7 @@ fn extract_query_options(command: &Commands) -> Option<QueryOptions> {
             _ => None,
         },
         Commands::Graph(cmd) => match cmd {
-            cli::GraphCommands::Calls(opts) => Some(opts.clone()),
+            cli::GraphCommands::Calls(args) => Some(args.options.clone()),
             cli::GraphCommands::Callers(args) => Some(args.options.clone()),
             cli::GraphCommands::Callees(args) => Some(args.options.clone()),
             cli::GraphCommands::Export(args) => Some(args.options.clone()),
@@ -448,8 +444,6 @@ fn extract_query_options(command: &Commands) -> Option<QueryOptions> {
             cli::FindCommands::Bytes(args) => Some(args.options.clone()),
             cli::FindCommands::Function(args) => Some(args.options.clone()),
             cli::FindCommands::Calls(args) => Some(args.options.clone()),
-            cli::FindCommands::Crypto(opts) => Some(opts.clone()),
-            cli::FindCommands::Interesting(opts) => Some(opts.clone()),
         },
         _ => None,
     }
@@ -1079,7 +1073,9 @@ fn execute_via_bridge(
         Commands::Graph(cmd) => {
             use cli::GraphCommands;
             match cmd {
-                GraphCommands::Calls(opts) => client.graph_calls(opts.limit.or(default_limit)),
+                GraphCommands::Calls(args) => {
+                    client.graph_calls(args.options.limit.or(default_limit), args.after.as_deref())
+                }
                 GraphCommands::Callers(args) => {
                     client.graph_callers(args.resolved_target(), args.depth)
                 }
@@ -1096,8 +1092,6 @@ fn execute_via_bridge(
                 FindCommands::Bytes(args) => client.find_bytes(&args.hex),
                 FindCommands::Function(args) => client.find_function(&args.pattern),
                 FindCommands::Calls(args) => client.find_calls(args.resolved_target()),
-                FindCommands::Crypto(_) => client.find_crypto(),
-                FindCommands::Interesting(_) => client.find_interesting(),
             }
         }
         Commands::Diff(cmd) => {

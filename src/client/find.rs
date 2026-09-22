@@ -1,9 +1,8 @@
 //! Search operations for the [`crate::Ghidra`] facade (`ghidra.find`).
 //!
-//! [`Find`] searches for strings, byte patterns, functions, calls, crypto
-//! constants, and "interesting"/notable functions. Every method returns a raw
-//! [`serde_json::Value`]: search results vary in shape by kind and are surfaced
-//! faithfully rather than force-fit to one model.
+//! [`Find`] searches for strings, byte patterns, functions, and calls. Every
+//! method returns a raw [`serde_json::Value`]: search results vary in shape by
+//! kind and are surfaced faithfully rather than force-fit to one model.
 
 use std::sync::Arc;
 
@@ -80,20 +79,6 @@ impl Find {
         self.inner
             .send("find_calls", Some(json!({"function": target})))
             .await
-    }
-
-    /// Search for cryptographic constants.
-    #[instrument(name = "Find::crypto", skip_all, err(Debug))]
-    pub async fn crypto(&self) -> Result<Value> {
-        // return the raw find_crypto payload
-        self.inner.send("find_crypto", None).await
-    }
-
-    /// Search for "interesting"/notable functions.
-    #[instrument(name = "Find::interesting", skip_all, err(Debug))]
-    pub async fn interesting(&self) -> Result<Value> {
-        // return the raw find_interesting payload
-        self.inner.send("find_interesting", None).await
     }
 }
 

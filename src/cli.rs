@@ -815,12 +815,6 @@ pub enum FindCommands {
     Function(FindFunctionArgs),
     /// Find calls to function
     Calls(FindCallsArgs),
-    /// Find crypto constants
-    #[command(alias = "encryption")]
-    Crypto(QueryOptions),
-    /// Find interesting functions
-    #[command(alias = "suspicious", alias = "notable")]
-    Interesting(QueryOptions),
 }
 
 #[derive(Args, Clone, Serialize, Deserialize, Debug)]
@@ -868,7 +862,7 @@ impl FindCallsArgs {
 #[derive(Subcommand, Clone, Serialize, Deserialize, Debug)]
 pub enum GraphCommands {
     /// Call graph
-    Calls(QueryOptions),
+    Calls(GraphCallsArgs),
     /// Get callers of function
     #[command(alias = "called-by", alias = "incoming")]
     Callers(GraphFunctionArgs),
@@ -877,6 +871,16 @@ pub enum GraphCommands {
     Callees(GraphFunctionArgs),
     /// Export graph
     Export(GraphExportArgs),
+}
+
+#[derive(Args, Clone, Serialize, Deserialize, Debug)]
+pub struct GraphCallsArgs {
+    /// Opaque keyset cursor: resume the graph from this function entry address
+    /// (as returned in a previous page's `next_cursor`).
+    #[arg(long)]
+    pub after: Option<String>,
+    #[command(flatten)]
+    pub options: QueryOptions,
 }
 
 #[derive(Args, Clone, Serialize, Deserialize, Debug)]

@@ -19,12 +19,21 @@ commands don't cover.
 ## Diff
 
 ```bash
-ghidra diff programs <program1> <program2> [--format F]
-ghidra diff functions <func1> <func2> [--format F]
+ghidra diff programs <program1> <program2>
+ghidra diff functions <func1> <func2>
 ```
 
-`diff programs` compares two programs in the project; `diff functions` compares
-two functions (e.g. across versions of a binary).
+`diff programs` compares two programs in the project using Ghidra's native
+`ProgramDiff` engine. `<program1>` must be the currently-loaded program; the
+bridge opens `<program2>` read-only from the project and returns the differences
+grouped by category (bytes, code units, symbols, comments, …) with a count and a
+sample of representative addresses per category.
+
+`diff functions` compares two functions by decompiling both and running a
+line-level LCS (Myers) diff over the decompiled C text. The result carries a
+`hunks` array — unified-diff-style groups of `insert`/`delete`/`equal` lines with
+old/new line numbers — plus an `insertions`/`deletions` summary. This diff runs
+CLI-side, so it is identical for the command-line tool and the library facade.
 
 ## Batch
 

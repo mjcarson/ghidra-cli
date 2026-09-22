@@ -64,6 +64,15 @@ pub struct StatsResult {
 pub struct GraphResult {
     pub nodes: Vec<GraphNode>,
     pub edges: Vec<GraphEdge>,
+    /// Total functions in the program (pagination denominator), when present.
+    #[serde(default)]
+    pub total_functions: Option<usize>,
+    /// Whether this is a partial page (more functions remain), when present.
+    #[serde(default)]
+    pub truncated: Option<bool>,
+    /// Opaque keyset cursor to resume the next page, when a page was truncated.
+    #[serde(default)]
+    pub next_cursor: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]

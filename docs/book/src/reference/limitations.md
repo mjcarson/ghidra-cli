@@ -7,18 +7,18 @@ exists.
 
 ## Command / runtime nuances
 
-- **`patch nop --count`** — the `--count` flag is accepted by the CLI but not
-  forwarded to the bridge; `patch nop` operates on a single address
-  (`execute_via_bridge` calls `client.patch_nop(&address)` with no count). NOPing
-  a range currently requires multiple invocations.
-- **`memory write` / `memory search`** — the CLI subcommands and the
-  `Memory::write`/`Memory::search` facade methods exist, but the bridge
-  implements no `write_memory`/`search_memory` handler, so they currently return
-  an `Unknown command` error. Only `memory map` and `memory read` reach a real
-  bridge handler.
-- **`comment set --comment-type`** — a client/bridge key mismatch can cause the
-  comment type to fall back to `EOL` rather than the requested category. Verify
-  the applied type after setting.
+- **Filter DSL — `IN`, `EXISTS`/`EMPTY`/`NULL`, and `AND`/`OR` precedence** — the
+  filter grammar accepts these forms, but the parser does not yet handle them:
+  `field IN [..]` and `field EXISTS|EMPTY|NULL` fail to parse, and `AND`/`OR` are
+  combined strictly left-to-right rather than binding `AND` tighter than `OR`, so
+  a mixed expression like `a OR b AND c` groups as `(a OR b) AND c`. Basic
+  comparisons and the string operators (`~`, `^`, `$`, `=~`) work. A parser
+  rework (descend into the wrapper grammar nodes; adopt precedence-aware parsing)
+  is the scheduled next task.
+- **`diff programs` / diff `--format`** — `diff programs` requires `<program1>` to
+  be the currently-loaded program (the bridge opens `<program2>` from the project
+  to compare against it). The `--format` flag on the `diff` subcommands is
+  accepted but not yet applied to the diff output.
 - **`x-ref list <target>`** — a target is effectively required (clap enforces a
   positional or `--target`); it is passed through to the `xrefs_list` bridge
   command.

@@ -74,6 +74,9 @@ csv = "1.3"
 # String similarity (for fuzzy matching)
 strsim = "0.11"
 
+# Line-level text diffing (Myers) for `diff functions` post-processing
+similar = "2.7"
+
 # Cross-platform support
 dunce = "1.0" # Windows path handling
 

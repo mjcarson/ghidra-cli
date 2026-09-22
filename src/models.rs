@@ -321,6 +321,15 @@ pub struct GraphResult {
     /// The edge count reported by the bridge, when present.
     #[serde(default)]
     pub edge_count: Option<usize>,
+    /// Total functions in the program (denominator for pagination), when present.
+    #[serde(default)]
+    pub total_functions: Option<usize>,
+    /// Whether this is a partial page (more functions remain), when present.
+    #[serde(default)]
+    pub truncated: Option<bool>,
+    /// Opaque keyset cursor to resume the next page, when a page was truncated.
+    #[serde(default)]
+    pub next_cursor: Option<String>,
 }
 
 /// A node in a [`GraphResult`].

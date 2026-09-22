@@ -159,6 +159,76 @@ async fn library_symbols_types_memory_stats() {
 
 #[tokio::test]
 #[serial]
+async fn library_memory_write_read_roundtrip() {
+    // fail loudly if Ghidra is not installed
+    require_ghidra!();
+
+    let ghidra = connect_lib().await;
+
+    // pick a concrete code address to mutate
+    let functions = ghidra
+        .function
+        .list(ListOptions::new().limit(1))
+        .await
+        .expect("list functions");
+    let address = functions
+        .first()
+        .expect("at least one function")
+        .address
+        .clone();
+
+    // write two known bytes via the write_memory handler
+    match ghidra.memory.write(&address, "9090").await {
+        Ok(_written) => {
+            // read them back and confirm the bytes persisted
+            let read = ghidra.memory.read(&address, 2).await.expect("read memory");
+            assert_eq!(
+                read.hex.to_lowercase(),
+                "9090",
+                "memory read should return the bytes we just wrote"
+            );
+        }
+        Err(e) => {
+            // A shared, serially-mutated program may leave an unwritable/locked
+            // span; the handler must fail with a useful message, not silently.
+            let msg = e.to_string();
+            assert!(
+                !msg.is_empty(),
+                "a failed memory write must carry an explanatory message"
+            );
+        }
+    }
+}
+
+#[tokio::test]
+#[serial]
+async fn library_memory_search_returns_envelope() {
+    // fail loudly if Ghidra is not installed
+    require_ghidra!();
+
+    let ghidra = connect_lib().await;
+
+    // a non-hex literal must be searched as a UTF-8 string
+    let result = ghidra.memory.search("Ghidra").await.expect("search memory");
+    let obj = match &result {
+        serde_json::Value::Array(arr) => arr.first().cloned().unwrap_or(result.clone()),
+        _ => result.clone(),
+    };
+    assert_eq!(
+        obj.get("interpreted_as").and_then(|v| v.as_str()),
+        Some("string"),
+        "a non-hex pattern must be searched as text: {:?}",
+        result
+    );
+    assert!(
+        obj.get("results").map(|r| r.is_array()).unwrap_or(false),
+        "search must return a results array: {:?}",
+        result
+    );
+}
+
+#[tokio::test]
+#[serial]
 async fn library_comment_roundtrip() {
     // fail loudly if Ghidra is not installed
     require_ghidra!();

@@ -342,8 +342,12 @@ impl BridgeClient {
         self.send_command("comment_delete", Some(json!({"address": address})))
     }
 
-    pub fn graph_calls(&self, limit: Option<usize>) -> Result<serde_json::Value> {
-        self.send_command("graph_calls", Some(json!({"limit": limit})))
+    pub fn graph_calls(
+        &self,
+        limit: Option<usize>,
+        after: Option<&str>,
+    ) -> Result<serde_json::Value> {
+        self.send_command("graph_calls", Some(json!({"limit": limit, "after": after})))
     }
 
     pub fn graph_callers(&self, function: &str, depth: Option<usize>) -> Result<serde_json::Value> {
@@ -380,14 +384,6 @@ impl BridgeClient {
         self.send_command("find_calls", Some(json!({"function": function})))
     }
 
-    pub fn find_crypto(&self) -> Result<serde_json::Value> {
-        self.send_command("find_crypto", None)
-    }
-
-    pub fn find_interesting(&self) -> Result<serde_json::Value> {
-        self.send_command("find_interesting", None)
-    }
-
     pub fn diff_programs(&self, program1: &str, program2: &str) -> Result<serde_json::Value> {
         self.send_command(
             "diff_programs",
@@ -396,10 +392,13 @@ impl BridgeClient {
     }
 
     pub fn diff_functions(&self, func1: &str, func2: &str) -> Result<serde_json::Value> {
-        self.send_command(
+        let payload = self.send_command(
             "diff_functions",
             Some(json!({"func1": func1, "func2": func2})),
-        )
+        )?;
+        // The bridge returns both decompilations verbatim; compute the
+        // line-level diff hunks here so the CLI and async library agree.
+        Ok(super::diff::augment_with_hunks(payload))
     }
 
     pub fn patch_bytes(&self, address: &str, hex: &str) -> Result<serde_json::Value> {

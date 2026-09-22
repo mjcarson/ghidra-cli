@@ -29,9 +29,9 @@ after that reuses the warm Ghidra instance and returns in well under a second.
 - **Signature & variable editing** — set full C signatures, return types, calling conventions, and retype local variables
 - **Type system** — create structs/enums/typedefs, add/remove struct fields, apply and rename types
 - **Cross-references & call graphs** — trace references to/from addresses and walk caller/callee graphs
-- **Search** — find strings, byte patterns, functions, calls, crypto constants, and other interesting patterns
-- **Binary patching** — patch bytes, NOP instructions, and export a patched binary
-- **Symbols, comments, memory** — manage symbols, annotate with comments, read memory (write/search planned)
+- **Search** — find strings, byte patterns, functions, and calls
+- **Binary patching** — patch bytes, NOP instructions (architecture-correct encodings), and export a patched binary
+- **Symbols, comments, memory** — manage symbols, annotate with comments, read/write/search memory
 - **Scripting & batch** — run Ghidra Java/Python scripts (inline or from a file) and execute batches of CLI commands
 - **Flexible output** — human-readable, compact/pretty JSON, CSV/TSV, table, and more
 - **Powerful filtering** — expression-based filters (e.g. `size > 100 AND name ~ 'main'`)
@@ -318,8 +318,8 @@ ghidra comment delete ADDRESS [QUERY_OPTS]
 ```bash
 ghidra memory map [QUERY_OPTS]             # alias: mem; memory map / blocks
 ghidra memory read ADDRESS SIZE [QUERY_OPTS]
-ghidra memory write ADDRESS BYTES [--project P] [--program PROG]   # not yet implemented by the bridge
-ghidra memory search PATTERN [QUERY_OPTS]                          # not yet implemented by the bridge
+ghidra memory write ADDRESS BYTES [--project P] [--program PROG]   # write hex bytes
+ghidra memory search PATTERN [QUERY_OPTS]                          # search for a byte/string pattern
 ```
 
 ### Search / Find
@@ -329,8 +329,6 @@ ghidra find string PATTERN [QUERY_OPTS]    # alias: search
 ghidra find bytes HEX [QUERY_OPTS]         # e.g. "90 90 90"
 ghidra find function PATTERN [QUERY_OPTS]  # glob-style name patterns, e.g. "*crypt*"
 ghidra find calls TARGET [QUERY_OPTS]      # find calls to a function
-ghidra find crypto [QUERY_OPTS]            # detect crypto constants (alias: encryption)
-ghidra find interesting [QUERY_OPTS]       # notable/suspicious functions (aliases: suspicious, notable)
 ```
 
 ### Graph / Call Graph
@@ -575,7 +573,7 @@ workflows practical:
 
 1. `ghidra import suspicious.exe --project analysis` — import, analyze, and start the bridge
 2. `ghidra summary --project analysis` and `ghidra function list --count` — get the lay of the land
-3. `ghidra find interesting` / `ghidra find crypto` — surface notable code
+3. `ghidra find string <pattern>` / `ghidra find bytes <hex>` — locate strings and byte patterns
 4. `ghidra decompile <func>` — examine specific functions
 5. `ghidra x-ref to <addr>` / `ghidra graph callers <func> --depth 3` — trace data and control flow
 6. `ghidra type ...` and `ghidra function set-signature ...` — annotate types to improve decompilation

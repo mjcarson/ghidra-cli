@@ -1,9 +1,9 @@
 //! Memory operations for the [`crate::Ghidra`] facade (`ghidra.memory`).
 //!
-//! [`Memory`] returns the program's memory map and reads raw bytes at an
-//! address. `write`/`search` are provided for parity with the CLI but currently
-//! have no bridge handler, so they return an "Unknown command" error until one
-//! is added. `map`/`read` return typed [`crate::models`] values.
+//! [`Memory`] returns the program's memory map, reads raw bytes at an address,
+//! writes bytes at an address, and searches memory for a byte/string pattern.
+//! `map`/`read`/`write` return typed [`crate::models`] values; `search` returns
+//! a raw [`serde_json::Value`].
 
 use std::sync::Arc;
 
@@ -60,16 +60,13 @@ impl Memory {
 
     /// Write bytes at an address.
     ///
-    /// Note: the current bridge has no `write_memory` handler, so this returns an
-    /// "Unknown command" error until one is added (parity with the CLI).
-    ///
     /// # Arguments
     ///
     /// * `address` - The address to write to
     /// * `bytes` - The bytes to write, as a hex string
     #[instrument(name = "Memory::write", skip_all, err(Debug))]
     pub async fn write(&self, address: &str, bytes: &str) -> Result<MutationResult> {
-        // forward to the (currently unimplemented) write_memory handler
+        // forward to the write_memory handler
         let value = self
             .inner
             .send(
@@ -82,15 +79,12 @@ impl Memory {
 
     /// Search memory for a pattern (raw payload).
     ///
-    /// Note: the current bridge has no `search_memory` handler, so this returns
-    /// an "Unknown command" error until one is added (parity with the CLI).
-    ///
     /// # Arguments
     ///
-    /// * `pattern` - The search pattern
+    /// * `pattern` - The search pattern (hex bytes or literal string)
     #[instrument(name = "Memory::search", skip_all, err(Debug))]
     pub async fn search(&self, pattern: &str) -> Result<Value> {
-        // forward to the (currently unimplemented) search_memory handler
+        // forward to the search_memory handler
         self.inner
             .send("search_memory", Some(json!({"pattern": pattern})))
             .await

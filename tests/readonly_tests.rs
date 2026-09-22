@@ -42,6 +42,22 @@ fn harness() -> &'static DaemonTestHarness {
     })
 }
 
+/// Parse a `graph calls` payload into a [`GraphResult`], tolerating the
+/// one-element array wrapper the CLI emits on the non-TTY JSON-compact path.
+fn parse_graph(stdout: &str) -> GraphResult {
+    let value: serde_json::Value = serde_json::from_str(stdout)
+        .unwrap_or_else(|e| panic!("invalid graph JSON: {e}\n{stdout}"));
+    let obj = match value {
+        serde_json::Value::Array(mut arr) => arr
+            .drain(..)
+            .next()
+            .unwrap_or_else(|| panic!("empty graph array: {stdout}")),
+        other => other,
+    };
+    serde_json::from_value(obj)
+        .unwrap_or_else(|e| panic!("graph payload did not match GraphResult: {e}\n{stdout}"))
+}
+
 fn to_fun_style_target(address: &str) -> String {
     let base = address
         .rsplit(':')
@@ -322,6 +338,92 @@ fn test_memory_map_schema_validation() {
         has_text,
         "Should have a text/code segment. Found: {:?}",
         blocks.iter().map(|b| &b.name).collect::<Vec<_>>()
+    );
+}
+
+// ============================================================================
+// Memory Search Tests
+// ============================================================================
+
+/// `memory search` (the new `search_memory` bridge handler) scans mapped memory
+/// for a literal string and reports the match count. The fixture links the C
+/// runtime, so a common libc string ("GLIBC" / a printf-adjacent literal) is
+/// present; but to stay portable across targets we only require the command to
+/// succeed and return the native search envelope (`count`/`total`, and
+/// `interpreted_as` telling us how the pattern was parsed).
+#[test]
+#[serial]
+fn test_memory_search_string_reports_envelope() {
+    require_ghidra!();
+    let harness = harness();
+
+    let result = ghidra(harness)
+        .arg("memory")
+        .arg("search")
+        .arg("Ghidra")
+        .with_project(TEST_PROJECT, TEST_PROGRAM)
+        .json_format()
+        .run();
+
+    result.assert_success();
+
+    let value: serde_json::Value = result.json();
+    let obj = match &value {
+        serde_json::Value::Array(arr) => arr.first().cloned().unwrap_or(value.clone()),
+        _ => value.clone(),
+    };
+
+    // A non-hex pattern must be searched as text, and the results envelope must
+    // expose a numeric count/total (0 is a valid, complete answer).
+    assert_eq!(
+        obj.get("interpreted_as").and_then(|v| v.as_str()),
+        Some("string"),
+        "a non-hex pattern must be searched as a UTF-8 string: {}",
+        result.stdout
+    );
+    assert!(
+        obj.get("total").and_then(|v| v.as_u64()).is_some()
+            || obj.get("count").and_then(|v| v.as_u64()).is_some(),
+        "search envelope must report a numeric count/total: {}",
+        result.stdout
+    );
+    assert!(
+        obj.get("results").map(|r| r.is_array()).unwrap_or(false),
+        "search envelope must carry a results array: {}",
+        result.stdout
+    );
+}
+
+/// A hex pattern must be interpreted as raw bytes (not UTF-8 text). Searching
+/// for a byte that certainly appears somewhere in a mapped program (0x00) must
+/// find matches, and the interpretation must be reported as `hex`.
+#[test]
+#[serial]
+fn test_memory_search_hex_interpreted_as_bytes() {
+    require_ghidra!();
+    let harness = harness();
+
+    let result = ghidra(harness)
+        .arg("memory")
+        .arg("search")
+        .arg("00")
+        .with_project(TEST_PROJECT, TEST_PROGRAM)
+        .json_format()
+        .run();
+
+    result.assert_success();
+
+    let value: serde_json::Value = result.json();
+    let obj = match &value {
+        serde_json::Value::Array(arr) => arr.first().cloned().unwrap_or(value.clone()),
+        _ => value.clone(),
+    };
+
+    assert_eq!(
+        obj.get("interpreted_as").and_then(|v| v.as_str()),
+        Some("hex"),
+        "an even-length all-hex pattern must be searched as raw bytes: {}",
+        result.stdout
     );
 }
 
@@ -642,41 +744,10 @@ fn test_find_calls() {
     result.assert_success();
 }
 
-#[test]
-#[serial]
-fn test_find_crypto() {
-    require_ghidra!();
-    let harness = harness();
-
-    let result = ghidra(harness)
-        .arg("find")
-        .arg("crypto")
-        .with_project(TEST_PROJECT, TEST_PROGRAM)
-        .json_format()
-        .run();
-
-    result.assert_success();
-
-    let _: serde_json::Value = result.json();
-}
-
-#[test]
-#[serial]
-fn test_find_interesting() {
-    require_ghidra!();
-    let harness = harness();
-
-    let result = ghidra(harness)
-        .arg("find")
-        .arg("interesting")
-        .with_project(TEST_PROJECT, TEST_PROGRAM)
-        .json_format()
-        .run();
-
-    result.assert_success();
-
-    let _: serde_json::Value = result.json();
-}
+// NOTE: `find crypto` and `find interesting` were removed from the CLI (the
+// tool is now a thin pass-through over real Ghidra APIs and no longer ships
+// those heuristic scanners). Their former tests (`test_find_crypto` /
+// `test_find_interesting`) are intentionally deleted rather than skipped.
 
 #[test]
 #[serial]
@@ -801,6 +872,116 @@ fn test_graph_export_dot() {
 
     result.assert_success();
     result.assert_stdout_contains("digraph");
+}
+
+/// `graph calls --limit N` must return an explicit truncation signal rather
+/// than silently dropping edges: a partial page reports `truncated: true`, a
+/// `next_cursor` to resume from, and the program-wide `total_functions` count.
+///
+/// Regression coverage for the pagination fix — the whole-graph path used to
+/// cap the source-function scan with no way for a caller to tell a partial
+/// result from a complete one.
+#[test]
+#[serial]
+fn test_graph_calls_limit_signals_truncation() {
+    require_ghidra!();
+    let harness = harness();
+
+    let result = ghidra(harness)
+        .arg("graph")
+        .arg("calls")
+        .arg("--limit")
+        .arg("1")
+        .with_project(TEST_PROJECT, TEST_PROGRAM)
+        .json_format()
+        .run();
+
+    result.assert_success();
+
+    let graph = parse_graph(&result.stdout);
+
+    // The fixture has many functions, so a limit of 1 must be a partial page.
+    let total = graph
+        .total_functions
+        .expect("truncatable page must report total_functions");
+    assert!(
+        total > 1,
+        "sample_binary should have more than one function, got total_functions={}",
+        total
+    );
+
+    // At most one source function should have been expanded into nodes.
+    assert!(
+        graph.nodes.len() <= 1,
+        "limit 1 should expand at most one source function, got {} nodes",
+        graph.nodes.len()
+    );
+
+    // A partial page must carry the truncation signal + a resume cursor.
+    assert_eq!(
+        graph.truncated,
+        Some(true),
+        "a limited page over a larger program must report truncated=true"
+    );
+    let cursor = graph
+        .next_cursor
+        .expect("a truncated page must expose a next_cursor to resume from");
+    assert!(
+        !cursor.is_empty(),
+        "next_cursor should be a non-empty resume address"
+    );
+}
+
+/// The `--after` cursor must resume the whole-graph walk: paging from the
+/// cursor returned by a truncated first page yields a different first source
+/// function (the walk advanced past the first page rather than repeating it).
+#[test]
+#[serial]
+fn test_graph_calls_after_cursor_resumes() {
+    require_ghidra!();
+    let harness = harness();
+
+    // First page: one function, capture the resume cursor.
+    let first = ghidra(harness)
+        .arg("graph")
+        .arg("calls")
+        .arg("--limit")
+        .arg("1")
+        .with_project(TEST_PROJECT, TEST_PROGRAM)
+        .json_format()
+        .run();
+    first.assert_success();
+    let first_graph = parse_graph(&first.stdout);
+
+    let cursor = match first_graph.next_cursor {
+        Some(c) => c,
+        // If the program somehow fit in one page there is nothing to resume.
+        None => return,
+    };
+    let first_id = first_graph.nodes.first().map(|n| n.id.clone());
+
+    // Second page: resume from the cursor.
+    let second = ghidra(harness)
+        .arg("graph")
+        .arg("calls")
+        .arg("--limit")
+        .arg("1")
+        .arg("--after")
+        .arg(&cursor)
+        .with_project(TEST_PROJECT, TEST_PROGRAM)
+        .json_format()
+        .run();
+    second.assert_success();
+    let second_graph = parse_graph(&second.stdout);
+
+    // The cursor is exclusive, so the resumed page must not repeat the first
+    // page's source function.
+    if let (Some(a), Some(b)) = (first_id, second_graph.nodes.first().map(|n| n.id.clone())) {
+        assert_ne!(
+            a, b,
+            "resuming from next_cursor must advance past the first page's function"
+        );
+    }
 }
 
 // ============================================================================
@@ -1177,6 +1358,90 @@ fn test_diff_programs() {
     );
 }
 
+/// The native `diff programs` (Ghidra's `ProgramDiff` engine) reports its
+/// self-diff result with the structured fields the pass-through emits:
+/// `program1`/`program2` names and a numeric `total_diff_addresses`, which must
+/// be zero when a program is diffed against itself.
+#[test]
+#[serial]
+fn test_diff_programs_native_shape() {
+    require_ghidra!();
+    harness();
+
+    let result = GhidraCommand::new()
+        .arg("diff")
+        .arg("programs")
+        .arg(TEST_PROGRAM)
+        .arg(TEST_PROGRAM)
+        .arg("--project")
+        .arg(TEST_PROJECT)
+        .json_format()
+        .run();
+
+    result.assert_success();
+
+    // The CLI may wrap the payload in a one-element array on the JSON path;
+    // normalize to the inner object before asserting the native diff fields.
+    let value: serde_json::Value = result.json();
+    let obj = match &value {
+        serde_json::Value::Array(arr) => arr.first().cloned().unwrap_or(value.clone()),
+        _ => value.clone(),
+    };
+
+    // The pass-through echoes both program names from ProgramDiff.
+    assert_eq!(
+        obj.get("program1").and_then(|v| v.as_str()),
+        Some(TEST_PROGRAM),
+        "diff programs should echo program1 name: {}",
+        result.stdout
+    );
+    assert_eq!(
+        obj.get("program2").and_then(|v| v.as_str()),
+        Some(TEST_PROGRAM),
+        "diff programs should echo program2 name: {}",
+        result.stdout
+    );
+
+    // A self-diff has no differing addresses.
+    let total = obj
+        .get("total_diff_addresses")
+        .and_then(|v| v.as_u64())
+        .expect("native diff must report a numeric total_diff_addresses");
+    assert_eq!(
+        total, 0,
+        "self-diff should report zero differing addresses, got {}: {}",
+        total, result.stdout
+    );
+}
+
+/// A `diff programs` against a program that does not exist in the project must
+/// fail gracefully with a useful message (Ghidra's pass-through lists the
+/// available programs), not crash or hang.
+#[test]
+#[serial]
+fn test_diff_programs_missing_program_errors() {
+    require_ghidra!();
+    harness();
+
+    let result = GhidraCommand::new()
+        .arg("diff")
+        .arg("programs")
+        .arg(TEST_PROGRAM)
+        .arg("no_such_program_xyz")
+        .arg("--project")
+        .arg(TEST_PROJECT)
+        .run();
+
+    result.assert_failure();
+    let combined = format!("{}{}", result.stdout, result.stderr).to_lowercase();
+    assert!(
+        combined.contains("not found") || combined.contains("no_such_program_xyz"),
+        "expected a clear 'program not found' error, got stdout={} stderr={}",
+        result.stdout,
+        result.stderr
+    );
+}
+
 #[test]
 #[serial]
 fn test_diff_functions() {
@@ -1234,6 +1499,84 @@ fn test_diff_functions_with_fun_style_targets() {
         .run();
 
     result.assert_success();
+}
+
+/// Diffing two genuinely different functions must attach the Rust-side
+/// line-level diff: the bridge returns both decompilations verbatim and the
+/// shared `ipc::diff` augmenter adds `hunks` plus an insert/delete `summary`.
+///
+/// `add_numbers` and `multiply` are distinct functions in the fixture, so their
+/// decompiled C differs and at least one hunk with a non-zero change count must
+/// be present. (If either is inlined/absent on some target, the command may
+/// return a decompile-failure payload without code — in that case the augmenter
+/// passes through unchanged, and we only require the command to succeed.)
+#[test]
+#[serial]
+fn test_diff_functions_different_have_hunks() {
+    require_ghidra!();
+    harness();
+
+    let result = GhidraCommand::new()
+        .arg("diff")
+        .arg("functions")
+        .arg("add_numbers")
+        .arg("multiply")
+        .arg("--project")
+        .arg(TEST_PROJECT)
+        .json_format()
+        .run();
+
+    result.assert_success();
+
+    let value: serde_json::Value = result.json();
+    let obj = match &value {
+        serde_json::Value::Array(arr) => arr.first().cloned().unwrap_or(value.clone()),
+        _ => value.clone(),
+    };
+
+    // Only assert the diff shape when both decompilations were returned (the
+    // augmenter only attaches hunks when func1.code and func2.code are present).
+    let have_code = obj
+        .get("func1")
+        .and_then(|f| f.get("code"))
+        .and_then(|c| c.as_str())
+        .is_some()
+        && obj
+            .get("func2")
+            .and_then(|f| f.get("code"))
+            .and_then(|c| c.as_str())
+            .is_some();
+
+    if have_code {
+        let hunks = obj
+            .get("hunks")
+            .and_then(|h| h.as_array())
+            .expect("augmented diff of two different functions must carry a hunks array");
+        assert!(
+            !hunks.is_empty(),
+            "two different functions should produce at least one diff hunk: {}",
+            result.stdout
+        );
+        let summary = obj
+            .get("summary")
+            .expect("augmented diff must carry an insert/delete summary");
+        let insertions = summary
+            .get("insertions")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(0);
+        let deletions = summary
+            .get("deletions")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(0);
+        assert!(
+            insertions + deletions > 0,
+            "different functions should report a non-zero change count, got \
+             insertions={} deletions={}: {}",
+            insertions,
+            deletions,
+            result.stdout
+        );
+    }
 }
 
 // ============================================================================

@@ -206,8 +206,6 @@ ghidra find string PATTERN [QUERY_OPTS]     # alias: search
 ghidra find bytes HEX [QUERY_OPTS]
 ghidra find function PATTERN [QUERY_OPTS]   # glob patterns
 ghidra find calls FUNCTION [QUERY_OPTS]
-ghidra find crypto [QUERY_OPTS]             # detect AES/SHA/RSA constants
-ghidra find interesting [QUERY_OPTS]        # suspicious patterns
 ```
 
 ### Graph / Call Graph
@@ -243,7 +241,7 @@ ghidra patch nop ADDRESS [--count N] [--project P] [--program PROG]
 ghidra patch export -o OUTPUT [--project P] [--program PROG]
 ```
 
-Note: `--count` is parsed but currently not forwarded to the bridge. Runtime NOP behavior is single-address based.
+Note: `--count N` NOPs N consecutive instructions starting at ADDRESS. NOP bytes are assembled for the program's own architecture (correct on x86, ARM, AArch64, MIPS, …); if the assembler cannot produce a NOP for the processor, the command errors instead of writing invalid bytes.
 
 ### Script Execution
 
@@ -406,7 +404,6 @@ ghidra function list --filter "NOT name ^ 'FUN_'" --fields name,address,size --l
 # 3. Investigate
 ghidra decompile main --project analysis
 ghidra decompile main --with-vars --with-params --json --project analysis  # structured output
-ghidra find crypto --project analysis
 ghidra find string "password" --project analysis
 
 # 4. Deep dive

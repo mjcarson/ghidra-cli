@@ -53,13 +53,16 @@ impl Diff {
     /// * `func2` - The second function name/address
     #[instrument(name = "Diff::functions", skip_all, err(Debug))]
     pub async fn functions(&self, func1: &str, func2: &str) -> Result<Value> {
-        // return the raw diff_functions payload
-        self.inner
+        // The bridge returns both decompilations verbatim; compute the
+        // line-level diff hunks here (shared with the CLI) so both agree.
+        let payload = self
+            .inner
             .send(
                 "diff_functions",
                 Some(json!({"func1": func1, "func2": func2})),
             )
-            .await
+            .await?;
+        Ok(crate::ipc::diff::augment_with_hunks(payload))
     }
 }
 

@@ -8,7 +8,9 @@ _Full-codebase review of the Rust CLI + async library that drives Ghidra headles
 
 The codebase is in **good overall health**. The bridge lifecycle (process-tree handling, liveness-aware readiness), the IPC envelope, the CLI surface, and the ~69 Java bridge handlers are largely consistent with each other and with the docs. The output-format precedence chain is well-reasoned. Most defects are localized correctness bugs and test-coverage gaps rather than architectural problems.
 
-The two highest-impact issues found were both **fixed this run**: the destructive `bridge status` (deleting discovery files of a live-but-busy JVM) and the filter DSL breakage. The most significant issue **left open** is that the `memory write` / `memory search` CLI subcommands have no bridge handler and fail with "Unknown command" — this has now been documented as a known limitation but not implemented.
+The destructive `bridge status` (deleting discovery files of a live-but-busy JVM) was fixed in the review pass. A subsequent **pass-through purification pass** (see §0 below) then removed the heuristic analysis wrappers and closed several of the items this review had left open — including implementing `memory write` / `memory search`, replacing the `diff programs` stub with Ghidra's native engine, giving `diff functions` a real line-level diff, and fixing `patch nop` to emit architecture-correct NOPs. The most significant issue **still open** after both passes is the **filter DSL parser** (`IN`, `EXISTS`/`EMPTY`/`NULL`, and `AND`/`OR` precedence do not parse/bind correctly) — scheduled as the next task.
+
+> **Reading order:** §0 (Purification Pass) reflects the *current* state and supersedes any item below it that it marks resolved. §1–§7 are the original review findings, preserved for traceability.
 
 ### Headline counts
 
@@ -22,6 +24,37 @@ The two highest-impact issues found were both **fixed this run**: the destructiv
 | Severity of open items | 1 high (memory write/search), plus several medium/low |
 
 Build after fixes: **clean**. Tests after fixes: **40/40 in-crate unit tests pass; all new integration tests pass (Ghidra installed here)**.
+
+---
+
+## 0. Purification Pass (pass-through refactor)
+
+_A follow-up pass made the tool a thinner pass-through over real Ghidra APIs: it removed the home-grown "analysis" heuristics, replaced a stub and a naive algorithm with real implementations, implemented two missing handlers, and hardened one silent cap. Verified: `cargo build` clean, `cargo fmt --check` clean, **45/45 lib+bin unit tests pass** (incl. 5 new `ipc::diff` hunk tests), all test targets compile, and the Java bridge compiles against the Ghidra 12.1.3 runtime jars. Documentation (README, mdbook, SKILL) was reconciled to present tense with no references to the removed features._
+
+### Changes
+
+- **Removed `find crypto` and `find interesting` entirely** — these were our own heuristics (hardcoded thresholds / a 9-word name list / a 3-entry crypto-constant table whose SHA and MD5 constants were wrong), not Ghidra analysis. Deleted from `cli.rs`, `main.rs`, `ipc/client.rs`, `client/find.rs`, and the Java bridge (`handleFindCrypto`/`handleFindInteresting` + dispatch). `find` now exposes `string`, `bytes`, `function`, `calls`.
+- **`diff programs` → native Ghidra `ProgramDiff`** — `handleDiffPrograms` (formerly a stub that ignored the second program) now opens `program2` read-only from the project and diffs it against the loaded program via `ProgramDiff`/`ProgramDiffFilter`, returning differences grouped by type with counts and sample addresses. (`program1` must be the currently-loaded program; the bridge errors clearly otherwise, keeping peak memory to two programs.)
+- **`diff functions` → line-level LCS diff** — replaced the naive positional line-by-line compare with a Myers/LCS diff (`similar` crate) in the new `src/ipc/diff.rs` module, shared by the sync CLI and async library. Emits unified-diff-style `hunks` (`insert`/`delete`/`equal` lines with old/new line numbers) plus an insertions/deletions summary; passes payloads through unchanged when decompilation failed.
+- **`patch nop` → architecture-correct NOPs** — synthesizes NOP bytes via Ghidra's `Assembler` for the program's own language instead of the old `0x90`-else-`0x00` guess (0x00 is not a NOP on ARM/AArch64/MIPS). Returns a clear error if the assembler cannot produce a NOP, rather than writing invalid bytes. Retains the `--count N` range support.
+- **`memory write` / `memory search` implemented** — new `write_memory` (clear code units + `Memory.setBytes`) and `search_memory` (`Memory.findBytes`, hex-or-UTF-8 pattern) bridge handlers, matching the wire args the client already sent. `search_memory` reports `total` and `truncated` alongside a capped `results` list (no silent truncation).
+- **`graph_calls` cursor pagination** — added a stateless keyset cursor (resume-after entry-point address) with `truncated` / `total_functions` / `next_cursor` in the response, eliminating the previous silent edge-dropping when a `limit` was applied. `graph_export` inherits it.
+- **`find string` verified** — confirmed working and left as a thin wrapper (case-insensitive substring over defined strings, with a raw memory-scan fallback); no change needed.
+
+### Tests added this pass
+
+- `tests/diff_tests.rs` (NEW, non-Ghidra) — 6 tests over `ipc::diff::augment_with_hunks` (identical/changed/inserted cases, tag+line-number shape, pass-through when code absent).
+- `tests/patch_tests.rs` (Ghidra-gated) — `test_patch_nop_count_range`, `test_memory_write_roundtrip`, `test_memory_write_invalid_hex_fails`, `test_patch_nop_encoding_is_not_zero_bytes`.
+- Removed the now-invalid `test_find_crypto` / `test_find_interesting` from `tests/readonly_tests.rs`.
+
+### Deferred from this pass (reported, not done)
+
+| Item | Reason |
+|------|--------|
+| **Filter DSL parser rework** (`IN`, `EXISTS`/`EMPTY`/`NULL`, `AND`/`OR` precedence) | Out of scope for the Ghidra-pass-through pass; it is pure Rust-side parser work. **Scheduled as the next task.** Documented in `docs/book/src/reference/limitations.md`. |
+| **`graph_callers` / `graph_callees` cursor pagination** | Big lift: these are recursive DAG traversals carrying a visited-set + frontier that cannot be encoded in a stateless keyset token without session state. They already bound by depth + visited-set (no silent truncation), so left as-is for a future stage. Only `graph_calls`/`graph_export` received the cursor. |
+| **`diff functions` semantic (non-textual) diff** | A line-level textual diff flags decompiler-renamed variables (`iVar1` vs `iVar2`) as changes. True semantic matching needs CodeCompare's data-flow pinning — a large effort that would reimplement analysis. Left as textual LCS; noted for a possible future higher-fidelity path. |
+| **diff `--format` flag** | The `--format` flag on `diff programs`/`diff functions` is still accepted but not applied to the diff output (carried over from the review; unchanged this pass). |
 
 ---
 
@@ -120,7 +153,7 @@ Prioritized. Everything below was **deferred by the fixers** (non-auto-fixable: 
 
 | Severity | Area | File:Line | Issue | Suggested action |
 |----------|------|-----------|-------|------------------|
-| **High** | IPC / CLI | `GhidraCliBridge.java` dispatch (~279); `src/main.rs:937-949`; `src/client/memory.rs:63-96` | `memory write` / `memory search` CLI subcommands + facade methods have no bridge handler → "Unknown command" at runtime. Now documented as a limitation. | Implement `handleWriteMemory`/`handleSearchMemory` (reuse `patch_bytes` / `handleFindBytes`), OR hide/remove the CLI subcommands and return a clear "not implemented" error. Product-behavior decision. |
+| ~~High~~ **RESOLVED (§0)** | IPC / CLI | `GhidraCliBridge.java` | `memory write` / `memory search` had no bridge handler → "Unknown command". | **Done in the purification pass:** `handleWriteMemory` (`Memory.setBytes`) and `handleSearchMemory` (`Memory.findBytes`, with `total`/`truncated`) implemented; both are now working pass-throughs. |
 | **High** | Filter | `src/filter/parser.rs:177` | `IN` operator cannot parse (`parse_comparison` doesn't descend into `in_check`) — documented in SKILL.md but 100% non-functional. | Descend into `in_check.into_inner()` to extract nested `field`/`value_list`; add end-to-end tests. Parser structural rework. |
 | **High** | Filter | `src/filter/parser.rs:163` | `EXISTS`/`EMPTY`/`NULL` cannot parse (existence_check node span matched against literals). Documented but non-functional. | Iterate `existence_check` inner pairs to pull nested `field` + keyword; build `FilterExpr::Exists`; add tests. |
 | Medium | Filter | `src/filter/parser.rs:66` | AND/OR combined strictly left-to-right; `a OR b AND c` mis-parses. Flagged with a TODO in-code. | Group AND-terms first then OR (or use pest `PrattParser`); assert tree shape in tests. |
@@ -141,23 +174,28 @@ Prioritized. Everything below was **deferred by the fixers** (non-auto-fixable: 
 ### Carried-forward known limitations (status update)
 | Limitation | Prior status | Current status |
 |------------|--------------|----------------|
-| `patch nop --count` not forwarded | Documented limitation | **FIXED this run** (client + bridge + async facade + tests). Update `limitations.md` to drop/adjust this entry. |
-| `comment set --comment-type` key mismatch | Documented limitation | **FIXED / hardened this run** (client `comment_set_args()` sends the `type` key; regression tests added). Bridge already accepted both keys. Update `limitations.md` accordingly. |
-| Some `test_disasm_*` fixtures land on data (not code) | Accepted limitation | **No change** — still an accepted fixture limitation; not addressed this run. |
+| `patch nop --count` not forwarded | Documented limitation | **FIXED** (review pass: client + bridge + async facade + tests). Dropped from `limitations.md`. |
+| `comment set --comment-type` key mismatch | Documented limitation | **FIXED / hardened** (review pass: client sends the `type` key; regression tests added). Dropped from `limitations.md`. |
+| `find crypto` / `find interesting` heuristics (oversold, broken crypto constants) | Open finding | **RESOLVED (§0)** — commands removed entirely; no longer exist. |
+| `memory write` / `memory search` "Unknown command" | High open item | **RESOLVED (§0)** — bridge handlers implemented. |
+| `patch nop` non-x86 NOP fallback (`0x00`) | Open finding | **RESOLVED (§0)** — NOP bytes now assembled per architecture via Ghidra's assembler. |
+| `diff programs` stub / `diff functions` positional compare | Open findings | **RESOLVED (§0)** — native `ProgramDiff` / line-level LCS diff. |
+| Some `test_disasm_*` fixtures land on data (not code) | Accepted limitation | **No change** — still an accepted fixture limitation. |
 | `.NET` binaries cannot be decompiled | Accepted limitation | **No change** — inherent Ghidra limitation; remains documented. |
 
-_Note: `find_headless_script` "support" join and the output-format precedence env level were pre-fixed before this run; both now have regression tests added this run and are not open items._
+_Note: `find_headless_script` "support" join and the output-format precedence env level were pre-fixed earlier; both have regression tests and are not open items._
 
 ---
 
 ## 7. Suggested Next Steps
 
-1. **Decide the `memory write`/`memory search` direction** (implement vs. hide) — highest-severity open item and the only user-facing "command that always errors."
-2. **Repair the filter DSL parser** — `IN`, `EXISTS`/`EMPTY`/`NULL`, and AND/OR precedence are documented features that are broken; a single focused parser pass (descend into wrapper nodes + adopt `PrattParser` for precedence) resolves three findings. Add the end-to-end tests noted in §4.
-3. **Fix numeric-vs-address filtering** (`evaluator.rs:51`) so `address=0x401000` works, since address fields are the most common filter target.
-4. **Resolve the two dropped CLI flags** (`--detach`, diff `--format`) — quick wins that remove silent no-ops; decide implement vs. remove.
-5. **Derive the decompile/diff client read timeout from `GHIDRA_CLI_DECOMPILE_TIMEOUT`** so the documented env var actually takes effect above 300s.
-6. **Update `limitations.md`** to reflect that `patch nop --count` and `comment --comment-type` are now fixed, and to keep the memory write/search entry until the code gap is closed.
+1. **Repair the filter DSL parser** (NEXT, scheduled) — `IN`, `EXISTS`/`EMPTY`/`NULL`, and AND/OR precedence are documented features that don't parse/bind correctly; a focused parser pass (descend into wrapper nodes + adopt `PrattParser` for precedence) resolves them. Add end-to-end tests.
+2. **Fix numeric-vs-address filtering** (`evaluator.rs:51`) so `address=0x401000` works, since address fields are the most common filter target.
+3. **Resolve the two dropped CLI flags** (`--detach`, diff `--format`) — quick wins that remove silent no-ops; decide implement vs. remove.
+4. **Derive the decompile/diff client read timeout from `GHIDRA_CLI_DECOMPILE_TIMEOUT`** so the documented env var actually takes effect above 300s.
+5. **Consider `graph_callers`/`graph_callees` pagination** (see §0 deferred) for a future stage, and a higher-fidelity semantic `diff functions` if textual-LCS noise proves limiting.
+
+_The purification pass (§0) already resolved the previously-highest item (`memory write`/`memory search`) and dropped the `patch nop --count`, `comment --comment-type`, and heuristic-command entries from `limitations.md`._
 7. **Consider exporting `GhidraClient` (and format/filter helpers) for integration testing**, or accept the inline unit tests as the coverage boundary — currently several fixes are only unit-tested in-crate.
 
 ---

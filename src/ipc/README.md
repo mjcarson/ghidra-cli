@@ -54,7 +54,7 @@ BridgeClient wraps all bridge commands as typed methods:
 | Symbols | `symbol_list()`, `symbol_get()`, `symbol_create()`, `symbol_delete()`, `symbol_rename()` |
 | Types | `type_list()`, `type_get()`, `type_create()`, `type_apply()` |
 | Comments | `comment_list()`, `comment_get()`, `comment_set()`, `comment_delete()` |
-| Search | `find_string()`, `find_bytes()`, `find_function()`, `find_calls()`, `find_crypto()`, `find_interesting()` |
+| Search | `find_string()`, `find_bytes()`, `find_function()`, `find_calls()` |
 | Graph | `graph_calls()`, `graph_callers()`, `graph_callees()`, `graph_export()` |
 | Diff | `diff_programs()`, `diff_functions()` |
 | Patch | `patch_bytes()`, `patch_nop()`, `patch_export()` |

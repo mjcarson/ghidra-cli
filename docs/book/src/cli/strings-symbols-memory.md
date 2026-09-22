@@ -39,17 +39,18 @@ The `memory` group (alias `mem`):
 ```bash
 ghidra memory map                       # memory block layout
 ghidra memory read  <address> <size>    # read bytes
-ghidra memory write <address> <bytes>   # write bytes (hex)  — NOT YET IMPLEMENTED
-ghidra memory search <pattern>          # search memory      — NOT YET IMPLEMENTED
+ghidra memory write <address> <bytes>   # write bytes (hex)
+ghidra memory search <pattern>          # search memory for a byte/string pattern
 ```
 
 `memory map` returns blocks with name, start/end, size, permissions, and
 initialized/loaded flags (see the [Data Models](../library/models.md)
 `MemoryBlock`).
 
-> **Caveat:** `memory write` and `memory search` are accepted by the CLI (and
-> the `Memory::write`/`Memory::search` facade methods) but the bridge implements
-> **no `write_memory`/`search_memory` handler**, so they currently return an
-> `Unknown command` error. To persist byte changes to a file today, use `patch
-> bytes` and patch export in [Search & Patch](./search-patch.md). See [Known
-> Limitations](../reference/limitations.md).
+`memory write` writes raw hex bytes at an address (clearing any code units in
+the span first) via Ghidra's `Memory.setBytes`. `memory search` scans program
+memory with `Memory.findBytes`: an even-length, all-hex `<pattern>` is matched
+as raw bytes, otherwise it is matched as UTF-8 text. The response reports the
+`total` number of matches alongside a capped `results` list, and sets
+`truncated: true` when the total exceeds the cap — so a partial result is always
+distinguishable from a complete one.

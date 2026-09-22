@@ -20,7 +20,7 @@ parentheses).
 | Graph (`callgraph`, `cg`) | `calls`, `callers`, `callees`, `export` | [Cross-References & Graphs](./xrefs-graphs.md) |
 | Type (`types`) | `list`, `get`, `create`, `apply`, `delete`, `rename`, `create-enum`, `typedef`, `add-field`, `del-field` | [Types & Comments](./types-comments.md) |
 | Comment (`comments`) | `list`, `get`, `set`, `delete` | [Types & Comments](./types-comments.md) |
-| Find (`search`) | `string`, `bytes`, `function`, `calls`, `crypto`, `interesting` | [Search & Patch](./search-patch.md) |
+| Find (`search`) | `string`, `bytes`, `function`, `calls` | [Search & Patch](./search-patch.md) |
 | Patch | `bytes`, `nop`, `export` | [Search & Patch](./search-patch.md) |
 | Script (`scripts`) | `run`, `python`, `java`, `list` | [Scripts, Diff & Batch](./scripts-diff-batch.md) |
 | Diff | `programs`, `functions` | [Scripts, Diff & Batch](./scripts-diff-batch.md) |

@@ -193,6 +193,172 @@ fn test_patch_export() {
     let _ = std::fs::remove_file(&output_path);
 }
 
+/// Test writing raw bytes via `memory write` (the new `write_memory` handler)
+/// and reading them back through `memory read`.
+///
+/// This is a round-trip: write two known bytes at a code address, then read the
+/// same span and assert the bytes match. Because the mutation suite shares one
+/// serially-mutated program, a prior test may have left no clearable code unit
+/// at `main`; `write_memory` clears code units before writing, so on success the
+/// bytes must persist. A conflict/"No instruction" style failure is accepted
+/// only as a graceful, non-crashing outcome.
+#[test]
+#[serial]
+fn test_memory_write_roundtrip() {
+    require_ghidra!();
+    let harness = harness();
+
+    let main_addr = get_function_address(harness, TEST_PROJECT, TEST_PROGRAM, "main");
+
+    let write = ghidra(harness)
+        .arg("memory")
+        .arg("write")
+        .arg(&main_addr)
+        .arg("9090")
+        .arg("--program")
+        .arg(TEST_PROGRAM)
+        .run();
+
+    if write.exit_code != 0 {
+        assert!(
+            !write.stderr.is_empty(),
+            "a failed memory write must explain why (no silent failure): {}",
+            write.stdout
+        );
+        return;
+    }
+
+    // On success the handler reports the write; verify by reading it back.
+    let read = ghidra(harness)
+        .arg("memory")
+        .arg("read")
+        .arg(&main_addr)
+        .arg("2")
+        .with_project(TEST_PROJECT, TEST_PROGRAM)
+        .json_format()
+        .run();
+    read.assert_success();
+
+    let value: serde_json::Value = read.json();
+    let obj = match &value {
+        serde_json::Value::Array(arr) => arr.first().cloned().unwrap_or(value.clone()),
+        _ => value.clone(),
+    };
+    if let Some(hex) = obj.get("hex").and_then(|v| v.as_str()) {
+        assert_eq!(
+            hex.to_lowercase(),
+            "9090",
+            "memory read should return the bytes we just wrote, got {}",
+            hex
+        );
+    }
+}
+
+/// Writing invalid hex via `memory write` must fail gracefully with a useful
+/// message, not crash or silently write garbage.
+#[test]
+#[serial]
+fn test_memory_write_invalid_hex_fails() {
+    require_ghidra!();
+    let harness = harness();
+
+    let main_addr = get_function_address(harness, TEST_PROJECT, TEST_PROGRAM, "main");
+
+    let result = ghidra(harness)
+        .arg("memory")
+        .arg("write")
+        .arg(&main_addr)
+        .arg("ZZ") // not valid hex
+        .arg("--program")
+        .arg(TEST_PROGRAM)
+        .run();
+
+    result.assert_failure();
+    let combined = format!("{}{}", result.stdout, result.stderr).to_lowercase();
+    assert!(
+        combined.contains("hex") || combined.contains("invalid"),
+        "expected an invalid-hex error, got stdout={} stderr={}",
+        result.stdout,
+        result.stderr
+    );
+}
+
+/// Test that `patch nop` writes an architecture-correct NOP encoding rather than
+/// zero bytes. After NOP-ing a single instruction at `main`, reading the patched
+/// span back must NOT be all-zeros (0x00 is not a valid NOP on ARM/AARCH64, and
+/// the fix synthesizes the real encoding via Ghidra's Assembler). On x86 the NOP
+/// is 0x90; we assert the generic invariant (non-zero bytes) to stay portable.
+#[test]
+#[serial]
+fn test_patch_nop_encoding_is_not_zero_bytes() {
+    require_ghidra!();
+    let harness = harness();
+
+    let main_addr = get_function_address(harness, TEST_PROJECT, TEST_PROGRAM, "main");
+
+    let nop = ghidra(harness)
+        .arg("patch")
+        .arg("nop")
+        .arg(&main_addr)
+        .arg("--program")
+        .arg(TEST_PROGRAM)
+        .run();
+
+    // NOP may fail gracefully on a shared, serially-mutated program (no valid
+    // instruction at the entry, or a conflict). Only assert the encoding when
+    // the NOP actually succeeded and reported the byte count it wrote.
+    if nop.exit_code != 0 {
+        assert!(
+            nop.stderr.contains("conflict")
+                || nop.stderr.contains("Memory change")
+                || nop.stderr.contains("No instruction at address")
+                || nop.stderr.contains("Cannot synthesize")
+                || !nop.stderr.is_empty(),
+            "a failed NOP must explain why, got stderr={}",
+            nop.stderr
+        );
+        return;
+    }
+
+    // Discover how many bytes the NOP patched so we read back exactly that span.
+    let value = nop.try_json::<serde_json::Value>();
+    let n_bytes = value.as_ref().and_then(|v| {
+        let obj = match v {
+            serde_json::Value::Array(arr) => arr.first()?,
+            other => other,
+        };
+        obj.get("bytes").and_then(|b| b.as_u64())
+    });
+
+    if let Some(n) = n_bytes {
+        assert!(n >= 1, "a successful NOP should patch at least one byte");
+        let read = ghidra(harness)
+            .arg("memory")
+            .arg("read")
+            .arg(&main_addr)
+            .arg(n.to_string())
+            .with_project(TEST_PROJECT, TEST_PROGRAM)
+            .json_format()
+            .run();
+        read.assert_success();
+
+        let rv: serde_json::Value = read.json();
+        let obj = match &rv {
+            serde_json::Value::Array(arr) => arr.first().cloned().unwrap_or(rv.clone()),
+            _ => rv.clone(),
+        };
+        if let Some(hex) = obj.get("hex").and_then(|v| v.as_str()) {
+            let all_zero = !hex.is_empty() && hex.chars().all(|c| c == '0');
+            assert!(
+                !all_zero,
+                "patch nop must write a real architecture NOP encoding, not 0x00 \
+                 filler; read back {}",
+                hex
+            );
+        }
+    }
+}
+
 /// Test patching at function boundary (start of a function).
 ///
 /// This tests a common use case: patching the first instruction

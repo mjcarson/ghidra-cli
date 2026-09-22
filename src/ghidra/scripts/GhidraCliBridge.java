@@ -9,6 +9,8 @@
 // implementation using Ghidra's bundled Gson for JSON serialization.
 
 import ghidra.app.script.GhidraScript;
+import ghidra.app.plugin.assembler.Assembler;
+import ghidra.app.plugin.assembler.Assemblers;
 import ghidra.app.decompiler.DecompInterface;
 import ghidra.app.decompiler.DecompileResults;
 import ghidra.app.cmd.function.ApplyFunctionSignatureCmd;
@@ -30,6 +32,10 @@ import ghidra.program.model.listing.*;
 import ghidra.program.model.mem.Memory;
 import ghidra.program.model.mem.MemoryBlock;
 import ghidra.program.model.symbol.*;
+import ghidra.program.util.ProgramDiff;
+import ghidra.program.util.ProgramDiffFilter;
+import ghidra.program.model.address.AddressSetView;
+import ghidra.program.model.address.AddressIterator;
 import ghidra.util.task.ConsoleTaskMonitor;
 import ghidra.util.task.TaskMonitor;
 
@@ -221,8 +227,6 @@ public class GhidraCliBridge extends GhidraScript {
             case "find_bytes":      return handleFindBytes(args);
             case "find_function":   return handleFindFunction(args);
             case "find_calls":      return handleFindCalls(args);
-            case "find_crypto":     return handleFindCrypto();
-            case "find_interesting": return handleFindInteresting();
             // Symbol commands
             case "symbol_list":     return handleSymbolList(args);
             case "symbol_get":      return handleSymbolGet(args);
@@ -274,8 +278,10 @@ public class GhidraCliBridge extends GhidraScript {
             case "batch":           return handleBatch(args);
             // Bridge info
             case "bridge_info":     return handleBridgeInfo();
-            // Memory read
+            // Memory read/write/search
             case "read_memory":     return handleReadMemory(args);
+            case "write_memory":    return handleWriteMemory(args);
+            case "search_memory":   return handleSearchMemory(args);
             default:                return null;
         }
     }
@@ -1965,114 +1971,6 @@ public class GhidraCliBridge extends GhidraScript {
         }
     }
 
-    private JsonObject handleFindCrypto() {
-        if (currentProgram == null) return errorResult("No program loaded");
-
-        try {
-            Memory memory = currentProgram.getMemory();
-            JsonArray results = new JsonArray();
-
-            String[][] cryptoPatterns = {
-                {"AES S-box", "637c777bf26b6fc53001672bfed7ab76"},
-                {"SHA-256", "428a2f98d728ae227137449123ef65cd"},
-                {"MD5", "d76aa478e8c7b756242070db01234567"}
-            };
-
-            for (String[] cp : cryptoPatterns) {
-                String name = cp[0];
-                String hexPattern = cp[1];
-                byte[] searchBytes = new byte[hexPattern.length() / 2];
-                for (int i = 0; i < searchBytes.length; i++) {
-                    searchBytes[i] = (byte) Integer.parseInt(hexPattern.substring(i * 2, i * 2 + 2), 16);
-                }
-
-                Address addr = memory.getMinAddress();
-                Address found = memory.findBytes(addr, searchBytes, null, true, monitor);
-                if (found != null) {
-                    JsonObject item = new JsonObject();
-                    item.addProperty("type", name);
-                    item.addProperty("address", found.toString());
-                    item.addProperty("pattern", hexPattern);
-                    results.add(item);
-                }
-            }
-
-            JsonObject result = new JsonObject();
-            result.add("results", results);
-            result.addProperty("count", results.size());
-            return result;
-        } catch (Exception e) {
-            return errorResult("Failed to find crypto: " + e.getMessage());
-        }
-    }
-
-    private JsonObject handleFindInteresting() {
-        if (currentProgram == null) return errorResult("No program loaded");
-
-        try {
-            FunctionManager fm = currentProgram.getFunctionManager();
-            ReferenceManager refMgr = currentProgram.getReferenceManager();
-            List<JsonObject> resultsList = new ArrayList<>();
-
-            String[] suspiciousNames = {"password", "key", "encrypt", "decrypt", "crypt",
-                "auth", "login", "admin", "secret"};
-
-            FunctionIterator iter = fm.getFunctions(true);
-            while (iter.hasNext()) {
-                Function func = iter.next();
-                String funcName = func.getName();
-                Address funcAddr = func.getEntryPoint();
-                long funcSize = func.getBody().getNumAddresses();
-
-                int xrefCount = 0;
-                for (Reference ref : refMgr.getReferencesTo(funcAddr)) {
-                    xrefCount++;
-                }
-
-                JsonArray reasons = new JsonArray();
-
-                if (funcSize > 1000) {
-                    reasons.add(new JsonPrimitive("large function (" + funcSize + " bytes)"));
-                }
-                if (xrefCount > 50) {
-                    reasons.add(new JsonPrimitive("many xrefs (" + xrefCount + ")"));
-                }
-                for (String sus : suspiciousNames) {
-                    if (funcName.toLowerCase().contains(sus)) {
-                        reasons.add(new JsonPrimitive("suspicious name"));
-                        break;
-                    }
-                }
-
-                if (reasons.size() > 0) {
-                    JsonObject item = new JsonObject();
-                    item.addProperty("name", funcName);
-                    item.addProperty("address", funcAddr.toString());
-                    item.addProperty("size", funcSize);
-                    item.addProperty("xrefs", xrefCount);
-                    item.add("reasons", reasons);
-                    resultsList.add(item);
-                }
-            }
-
-            // Sort by number of reasons (descending)
-            resultsList.sort((a, b) -> b.getAsJsonArray("reasons").size() - a.getAsJsonArray("reasons").size());
-
-            JsonArray results = new JsonArray();
-            int limit = Math.min(50, resultsList.size());
-            for (int i = 0; i < limit; i++) {
-                results.add(resultsList.get(i));
-            }
-
-            JsonObject result = new JsonObject();
-            result.add("results", results);
-            result.addProperty("count", resultsList.size());
-            return result;
-        } catch (Exception e) {
-            return errorResult("Failed to find interesting functions: " + e.getMessage());
-        }
-    }
-
     // --- Symbol Handlers ---
 
     private JsonObject handleSymbolList(JsonObject args) {
@@ -3098,6 +2996,11 @@ public class GhidraCliBridge extends GhidraScript {
         if (currentProgram == null) return errorResult("No program loaded");
 
         int limit = getArgInt(args, "limit", 0);
+        // Opaque keyset cursor: the entry-point address (hex) to resume from.
+        // Chunking on the source-function boundary means every emitted function
+        // contributes ALL its outgoing edges, so a capped page never silently
+        // drops edges the way the old source-scan cap did.
+        String after = getArgString(args, "after");
 
         FunctionManager fm = currentProgram.getFunctionManager();
         ReferenceManager refMgr = currentProgram.getReferenceManager();
@@ -3105,11 +3008,34 @@ public class GhidraCliBridge extends GhidraScript {
         JsonArray edges = new JsonArray();
         int count = 0;
 
-        FunctionIterator iter = fm.getFunctions(true);
+        FunctionIterator iter;
+        if (after != null && !after.isEmpty()) {
+            Address start = resolveAddress(after);
+            if (start == null) return errorResult("Invalid cursor address: " + after);
+            // getFunctions(start, true) starts AT start; the resume function is
+            // skipped inside the loop so the cursor is exclusive.
+            iter = fm.getFunctions(start, true);
+        } else {
+            iter = fm.getFunctions(true);
+        }
+
+        String nextCursor = null;
+        boolean truncated = false;
         while (iter.hasNext()) {
-            if (limit > 0 && count >= limit) break;
             Function func = iter.next();
             String funcAddr = func.getEntryPoint().toString();
+
+            // Exclusive cursor: skip the resume function itself.
+            if (after != null && funcAddr.equals(after)) {
+                continue;
+            }
+
+            // Reached the page limit: record where the next page resumes.
+            if (limit > 0 && count >= limit) {
+                truncated = true;
+                nextCursor = funcAddr;
+                break;
+            }
 
             JsonObject node = new JsonObject();
             node.addProperty("id", funcAddr);
@@ -3143,6 +3069,11 @@ public class GhidraCliBridge extends GhidraScript {
         result.add("edges", edges);
         result.addProperty("node_count", nodes.size());
         result.addProperty("edge_count", edges.size());
+        result.addProperty("total_functions", fm.getFunctionCount());
+        result.addProperty("truncated", truncated);
+        if (nextCursor != null) {
+            result.addProperty("next_cursor", nextCursor);
+        }
         return result;
     }
 
@@ -3325,48 +3256,142 @@ public class GhidraCliBridge extends GhidraScript {
 
     // --- Diff Handlers ---
 
+    // Compute a real two-program diff via Ghidra's native ProgramDiff engine.
+    // program1 is the currently-loaded program (or the named "program1" arg if
+    // it matches the loaded program's name); program2 is resolved from the
+    // project by name and opened read-only. All result addresses are expressed
+    // in program1's address space. This is a thin pass-through: Ghidra computes
+    // the diff; we only reformat AddressSetView into JSON and turn
+    // ProgramConflictException/CancelledException into stable error strings.
     private JsonObject handleDiffPrograms(JsonObject args) {
         if (currentProgram == null) return errorResult("No program loaded");
 
         String prog1 = getArgString(args, "program1");
         String prog2 = getArgString(args, "program2");
-        if (prog1 == null) prog1 = "";
-        if (prog2 == null) prog2 = "";
+        if (prog2 == null || prog2.isEmpty()) {
+            return errorResult("program2 required");
+        }
 
+        Project project = state.getProject();
+        if (project == null) return errorResult("No project open");
+
+        Program program1 = currentProgram;
+        // If program1 was named and differs from the loaded program, the caller
+        // must open it first — the diff always uses the loaded program as p1.
+        if (prog1 != null && !prog1.isEmpty() && !prog1.equals(program1.getName())) {
+            return errorResult("program1 must be the currently-loaded program ("
+                + program1.getName() + "); open it first, then diff against program2");
+        }
+
+        // Sample cap for representative addresses per diff category.
+        final int SAMPLE_CAP = 20;
+
+        Object consumer = project;
+        Program program2 = null;
         try {
-            FunctionManager fm = currentProgram.getFunctionManager();
-            Memory memory = currentProgram.getMemory();
-            SymbolTable symbolTable = currentProgram.getSymbolTable();
+            ProjectData projectData = project.getProjectData();
+            DomainFolder rootFolder = projectData.getRootFolder();
 
-            JsonObject prog1Stats = new JsonObject();
-            prog1Stats.addProperty("name", prog1);
-            prog1Stats.addProperty("function_count", fm.getFunctionCount());
-            prog1Stats.addProperty("memory_size", memory.getSize());
-            prog1Stats.addProperty("symbol_count", symbolTable.getNumSymbols());
-
-            JsonArray memBlocks = new JsonArray();
-            for (MemoryBlock block : memory.getBlocks()) {
-                JsonObject blockObj = new JsonObject();
-                blockObj.addProperty("name", block.getName());
-                blockObj.addProperty("start", block.getStart().toString());
-                blockObj.addProperty("end", block.getEnd().toString());
-                blockObj.addProperty("size", block.getSize());
-                memBlocks.add(blockObj);
+            DomainFile df2 = null;
+            for (DomainFile f : rootFolder.getFiles()) {
+                if (f.getName().equals(prog2)) {
+                    df2 = f;
+                    break;
+                }
             }
-            prog1Stats.add("memory_blocks", memBlocks);
+            if (df2 == null) {
+                String path = prog2.startsWith("/") ? prog2 : "/" + prog2;
+                df2 = projectData.getFile(path);
+            }
+            if (df2 == null) {
+                StringBuilder available = new StringBuilder();
+                for (DomainFile f : rootFolder.getFiles()) {
+                    if (available.length() > 0) available.append(", ");
+                    available.append(f.getName());
+                }
+                return errorResult("Program not found: " + prog2
+                    + ". Available: " + available.toString());
+            }
 
-            JsonObject prog2Stats = new JsonObject();
-            prog2Stats.addProperty("name", prog2);
-            prog2Stats.addProperty("note", "Comparison requires loading second program");
+            TaskMonitor mon = new ConsoleTaskMonitor();
+            DomainObject domObj = df2.getReadOnlyDomainObject(consumer,
+                DomainFile.DEFAULT_VERSION, mon);
+            if (!(domObj instanceof Program)) {
+                if (domObj != null) domObj.release(consumer);
+                return errorResult("Not a program: " + prog2);
+            }
+            program2 = (Program) domObj;
+
+            ProgramDiff pd;
+            try {
+                pd = new ProgramDiff(program1, program2);
+            } catch (ghidra.program.util.ProgramConflictException pce) {
+                return errorResult("Cannot diff programs (incompatible): " + pce.getMessage());
+            }
+
+            AddressSetView all;
+            try {
+                all = pd.getDifferences(new ProgramDiffFilter(ProgramDiffFilter.ALL_DIFFS), mon);
+            } catch (ghidra.util.exception.CancelledException ce) {
+                return errorResult("Diff cancelled");
+            }
+
+            JsonObject byType = new JsonObject();
+            for (int type : ProgramDiffFilter.getPrimaryTypes()) {
+                String typeName = ProgramDiffFilter.typeToName(type);
+                if (typeName == null || typeName.isEmpty()) continue;
+                AddressSetView typeDiffs;
+                try {
+                    typeDiffs = pd.getTypeDiffs(type, null, mon);
+                } catch (Exception e) {
+                    continue; // skip categories the engine can't compute
+                }
+                long numAddrs = typeDiffs.getNumAddresses();
+                if (numAddrs == 0) continue;
+
+                JsonArray sample = new JsonArray();
+                AddressIterator ai = typeDiffs.getAddresses(true);
+                int emitted = 0;
+                while (ai.hasNext() && emitted < SAMPLE_CAP) {
+                    sample.add(new JsonPrimitive(ai.next().toString()));
+                    emitted++;
+                }
+                JsonObject cat = new JsonObject();
+                cat.addProperty("count", numAddrs);
+                cat.add("sample", sample);
+                byType.add(typeName, cat);
+            }
 
             JsonObject result = new JsonObject();
-            result.add("program1", prog1Stats);
-            result.add("program2", prog2Stats);
-            result.addProperty("status", "partial");
-            result.addProperty("message", "Single program stats returned (multi-program comparison not implemented)");
+            result.addProperty("program1", program1.getName());
+            result.addProperty("program2", program2.getName());
+            result.addProperty("total_diff_addresses", all.getNumAddresses());
+            result.add("differences_by_type", byType);
+            result.addProperty("memory_matches", pd.memoryMatches());
+            try {
+                result.addProperty("only_in_program1",
+                    pd.getAddressesOnlyInOne().getNumAddresses());
+                result.addProperty("only_in_program2",
+                    pd.getAddressesOnlyInTwo().getNumAddresses());
+            } catch (Exception e) {
+                // memory-only helpers; ignore if unavailable
+            }
+            String warnings = pd.getWarnings();
+            if (warnings != null && !warnings.isEmpty()) {
+                result.addProperty("warnings", warnings);
+            }
+            result.addProperty("note", "Addresses are relative to program1's address space");
             return result;
         } catch (Exception e) {
             return errorResult("Failed to diff programs: " + e.getMessage());
+        } finally {
+            if (program2 != null) {
+                try {
+                    program2.release(consumer);
+                } catch (Exception e) {
+                    // best-effort release
+                }
+            }
         }
     }
 
@@ -3399,26 +3424,14 @@ public class GhidraCliBridge extends GhidraScript {
                 if (!res1.decompileCompleted()) return errorResult(decompileFailureMessage(func1, res1));
                 if (!res2.decompileCompleted()) return errorResult(decompileFailureMessage(func2, res2));
 
+                // Return both decompilations verbatim; the line-level diff is
+                // computed on the Rust side (Myers/LCS via the `similar` crate)
+                // so this handler stays a thin "decompile both" pass-through.
                 String code1 = res1.getDecompiledFunction().getC();
                 String code2 = res2.getDecompiledFunction().getC();
 
                 String[] lines1 = code1.split("\n");
                 String[] lines2 = code2.split("\n");
-
-                JsonArray diffLines = new JsonArray();
-                int maxLines = Math.max(lines1.length, lines2.length);
-                for (int i = 0; i < maxLines; i++) {
-                    String l1 = i < lines1.length ? lines1[i] : "";
-                    String l2 = i < lines2.length ? lines2[i] : "";
-                    if (!l1.equals(l2)) {
-                        JsonObject diff = new JsonObject();
-                        diff.addProperty("line", i + 1);
-                        diff.addProperty("func1", l1);
-                        diff.addProperty("func2", l2);
-                        diff.addProperty("status", "changed");
-                        diffLines.add(diff);
-                    }
-                }
 
                 JsonObject f1Info = new JsonObject();
                 f1Info.addProperty("name", func1.getName());
@@ -3433,8 +3446,6 @@ public class GhidraCliBridge extends GhidraScript {
                 JsonObject result = new JsonObject();
                 result.add("func1", f1Info);
                 result.add("func2", f2Info);
-                result.add("differences", diffLines);
-                result.addProperty("diff_count", diffLines.size());
                 return result;
             } finally {
                 decompiler.dispose();
@@ -3521,24 +3532,57 @@ public class GhidraCliBridge extends GhidraScript {
                 cursor = cursor.add(len);
             }
 
-            String processor = currentProgram.getLanguage().getProcessor().toString();
+            // Synthesize the NOP encoding via Ghidra's assembler so we get the
+            // correct, language- and endianness-specific bytes (0x00 is NOT a
+            // valid NOP on ARM/AARCH64/etc.). assembleLine derives disassembly
+            // context from the program, so ARM-vs-THUMB mode is resolved for us.
+            Assembler asm;
+            try {
+                asm = Assemblers.getAssembler(currentProgram);
+            } catch (Exception e) {
+                return errorResult("Cannot synthesize a NOP for processor "
+                    + currentProgram.getLanguage().getProcessor()
+                    + ": no assembler available (" + e.getMessage() + ")");
+            }
 
-            byte nopByte;
-            if (processor.toLowerCase().contains("x86")) {
-                nopByte = (byte) 0x90;
-            } else {
-                nopByte = (byte) 0x00;
+            byte[] nop;
+            try {
+                nop = asm.assembleLine(addr, "nop");
+            } catch (Exception e) {
+                return errorResult("Cannot synthesize a NOP for processor "
+                    + currentProgram.getLanguage().getProcessor()
+                    + ": assembler produced no 'nop' encoding (" + e.getMessage() + ")");
+            }
+            if (nop == null || nop.length == 0) {
+                return errorResult("Cannot synthesize a NOP for processor "
+                    + currentProgram.getLanguage().getProcessor()
+                    + ": assembler produced an empty 'nop' encoding");
+            }
+
+            int nopLen = nop.length;
+            // The NOP must tile the cleared span exactly; a leftover partial slot
+            // would leave an overlapping/invalid instruction behind.
+            if (totalLength % nopLen != 0) {
+                return errorResult("Cannot NOP " + totalLength + " bytes with a "
+                    + nopLen + "-byte NOP: span is not a whole multiple of the NOP length");
             }
 
             byte[] nopBytes = new byte[totalLength];
-            Arrays.fill(nopBytes, nopByte);
+            for (int i = 0; i < totalLength; i += nopLen) {
+                System.arraycopy(nop, 0, nopBytes, i, nopLen);
+            }
 
             Memory memory = currentProgram.getMemory();
             int txId = currentProgram.startTransaction("NOP instruction");
             try {
-                // Clear the existing instructions before writing NOP bytes
-                listing.clearCodeUnits(addr, addr.add(totalLength - 1), false);
+                // Clear the existing instructions, write the NOP bytes, then
+                // re-disassemble the span so the listing reflects the NOPs.
+                Address endAddr = addr.add(totalLength - 1);
+                listing.clearCodeUnits(addr, endAddr, false);
                 memory.setBytes(addr, nopBytes);
+                ghidra.app.cmd.disassemble.DisassembleCommand disCmd =
+                    new ghidra.app.cmd.disassemble.DisassembleCommand(addr, null, true);
+                disCmd.applyTo(currentProgram, monitor);
                 currentProgram.endTransaction(txId, true);
             } catch (Exception e) {
                 currentProgram.endTransaction(txId, false);
@@ -3880,6 +3924,112 @@ public class GhidraCliBridge extends GhidraScript {
             return result;
         } catch (Exception e) {
             return errorResult("Failed to read memory: " + e.getMessage());
+        }
+    }
+
+    // Write raw bytes at an address. Mirrors handlePatchBytes but reads the hex
+    // from the "bytes" key (the key the `memory write` CLI/facade sends).
+    private JsonObject handleWriteMemory(JsonObject args) {
+        if (currentProgram == null) return errorResult("No program loaded");
+
+        String addressStr = getArgString(args, "address");
+        String hexData = getArgString(args, "bytes");
+        if (addressStr == null || hexData == null) {
+            return errorResult("address and bytes required");
+        }
+
+        try {
+            Address addr = currentProgram.getAddressFactory().getAddress(addressStr);
+            if (addr == null) return errorResult("Invalid address: " + addressStr);
+
+            String hexClean = hexData.replace("0x", "").replace(" ", "");
+            if (hexClean.isEmpty() || hexClean.length() % 2 != 0) {
+                return errorResult("Invalid hex bytes (need even-length hex): " + hexData);
+            }
+            byte[] data = new byte[hexClean.length() / 2];
+            for (int i = 0; i < data.length; i++) {
+                try {
+                    data[i] = (byte) Integer.parseInt(hexClean.substring(i * 2, i * 2 + 2), 16);
+                } catch (NumberFormatException nfe) {
+                    return errorResult("Invalid hex byte at offset " + i + ": "
+                        + hexClean.substring(i * 2, i * 2 + 2));
+                }
+            }
+
+            Memory memory = currentProgram.getMemory();
+            Listing listing = currentProgram.getListing();
+            int txId = currentProgram.startTransaction("Write memory");
+            try {
+                // Clear existing instructions/data so setBytes doesn't conflict
+                Address endAddr = addr.add(data.length - 1);
+                listing.clearCodeUnits(addr, endAddr, false);
+                memory.setBytes(addr, data);
+                currentProgram.endTransaction(txId, true);
+            } catch (Exception e) {
+                currentProgram.endTransaction(txId, false);
+                throw e;
+            }
+
+            JsonObject result = new JsonObject();
+            result.addProperty("status", "written");
+            result.addProperty("address", addr.toString());
+            result.addProperty("bytes", data.length);
+            return result;
+        } catch (Exception e) {
+            return errorResult("Failed to write memory: " + e.getMessage());
+        }
+    }
+
+    // Search memory for a byte pattern or literal string. A pattern that is
+    // even-length and all-hex is interpreted as raw bytes; otherwise it is
+    // searched as UTF-8 text. Reports the full match "total" alongside a capped
+    // "results" list so callers can tell a partial result from a complete one.
+    private JsonObject handleSearchMemory(JsonObject args) {
+        if (currentProgram == null) return errorResult("No program loaded");
+
+        String pattern = getArgString(args, "pattern");
+        if (pattern == null || pattern.isEmpty()) return errorResult("pattern required");
+
+        final int CAP = 100;
+        try {
+            byte[] searchBytes;
+            String stripped = pattern.replace("0x", "").replace(" ", "");
+            boolean looksHex = stripped.length() >= 2 && stripped.length() % 2 == 0
+                               && stripped.matches("[0-9a-fA-F]+");
+            if (looksHex) {
+                searchBytes = new byte[stripped.length() / 2];
+                for (int i = 0; i < searchBytes.length; i++) {
+                    searchBytes[i] = (byte) Integer.parseInt(stripped.substring(i * 2, i * 2 + 2), 16);
+                }
+            } else {
+                searchBytes = pattern.getBytes(java.nio.charset.StandardCharsets.UTF_8);
+            }
+
+            Memory memory = currentProgram.getMemory();
+            JsonArray results = new JsonArray();
+            int total = 0;
+            Address addr = memory.getMinAddress();
+            while (addr != null) {
+                Address found = memory.findBytes(addr, searchBytes, null, true, monitor);
+                if (found == null) break;
+                total++;
+                if (results.size() < CAP) {
+                    JsonObject item = new JsonObject();
+                    item.addProperty("address", found.toString());
+                    results.add(item);
+                }
+                addr = found.add(1);
+            }
+
+            JsonObject result = new JsonObject();
+            result.add("results", results);
+            result.addProperty("count", results.size());
+            result.addProperty("total", total);
+            result.addProperty("interpreted_as", looksHex ? "hex" : "string");
+            if (total > results.size()) result.addProperty("truncated", true);
+            return result;
+        } catch (Exception e) {
+            return errorResult("Failed to search memory: " + e.getMessage());
         }
     }
 }

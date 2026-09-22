@@ -5,4 +5,5 @@
 
 pub mod async_client;
 pub mod client;
+pub mod diff;
 pub mod protocol;

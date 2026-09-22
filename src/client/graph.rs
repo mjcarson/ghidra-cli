@@ -35,12 +35,14 @@ impl Graph {
     /// # Arguments
     ///
     /// * `limit` - Optional cap on the number of source functions to expand
+    /// * `after` - Optional opaque keyset cursor (a function entry address, as
+    ///   returned in a previous page's `next_cursor`) to resume the next page
     #[instrument(name = "Graph::calls", skip_all, err(Debug))]
-    pub async fn calls(&self, limit: Option<usize>) -> Result<GraphResult> {
+    pub async fn calls(&self, limit: Option<usize>, after: Option<&str>) -> Result<GraphResult> {
         // request the call graph and decode the nodes/edges result
         let value = self
             .inner
-            .send("graph_calls", Some(json!({"limit": limit})))
+            .send("graph_calls", Some(json!({"limit": limit, "after": after})))
             .await?;
         extract_obj(value)
     }

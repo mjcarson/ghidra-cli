@@ -52,16 +52,13 @@ wrappers over these.
 | `list_exports` | List exports. |
 | `memory_map` | Memory block layout. |
 | `read_memory` | Read bytes. |
+| `write_memory` | Write hex bytes at an address (`Memory.setBytes`). |
+| `search_memory` | Search memory for a byte/string pattern (`Memory.findBytes`), with `total`/`truncated`. |
 | `symbol_list` | List symbols. |
 | `symbol_get` | Symbol details. |
 | `symbol_create` | Create symbol. |
 | `symbol_delete` | Delete symbol. |
 | `symbol_rename` | Rename symbol. |
-
-> **Note:** `memory write` and `memory search` are CLI subcommands with **no
-> bridge handler yet** — the bridge has no `write_memory`/`search_memory` case,
-> so they return an `Unknown command` error. See [Known
-> Limitations](./limitations.md).
 
 ## Cross-references & graphs
 
@@ -101,13 +98,11 @@ wrappers over these.
 | `find_string` | Find a string. |
 | `find_bytes` | Find a byte pattern. |
 | `find_function` | Find functions by pattern. |
-| `find_crypto` | Detect crypto constants. |
-| `find_interesting` | Heuristic findings. |
 | `patch_bytes` | Overwrite bytes. |
-| `patch_nop` | NOP out an instruction. |
+| `patch_nop` | NOP instruction(s); NOP bytes assembled for the program's language. |
 | `patch_export` | Export the patched program. |
-| `diff_programs` | Diff two programs. |
-| `diff_functions` | Diff two functions. |
+| `diff_programs` | Diff two programs via Ghidra's native `ProgramDiff`. |
+| `diff_functions` | Diff two functions (decompiled text, line-level LCS hunks). |
 
 ## Scripting & batch
 

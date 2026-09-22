@@ -752,6 +752,7 @@ dependencies = [
  "serde_json",
  "serde_yaml",
  "serial_test",
+ "similar",
  "strsim",
  "tabled",
  "tempfile",

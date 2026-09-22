@@ -44,11 +44,11 @@ groups. Each is a field on `Ghidra`:
 | `function` | `Functions` | list, get, decompile, disasm, calls, xrefs, rename, create, delete, set-signature/return-type/calling-convention/var-type |
 | `string` | `Strings` | list, refs |
 | `symbol` | `Symbols` | list, get, create, delete, rename |
-| `memory` | `Memory` | map, read (write/search forward to bridge handlers that are not yet implemented — see [Limitations](../reference/limitations.md)) |
+| `memory` | `Memory` | map, read, write, search |
 | `xref` | `XRefs` | to, from, list |
 | `types` | `Types` | list, get, create, apply, … |
 | `comment` | `Comments` | list, get, set, delete |
-| `find` | `Find` | string, bytes, function, calls, crypto, interesting |
+| `find` | `Find` | string, bytes, function, calls |
 | `graph` | `Graph` | calls, callers, callees, export |
 | `diff` | `Diff` | programs, functions |
 | `patch` | `Patch` | bytes, nop, export |

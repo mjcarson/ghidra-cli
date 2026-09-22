@@ -42,6 +42,22 @@ ghidra comment set <address> <text> [--comment-type TYPE]
 ghidra comment delete <address>
 ```
 
-`--comment-type` selects the comment category: `EOL`, `pre`, `post`, or `plate`
-(case-insensitive). Any other value is rejected with an `Invalid comment type`
-error.
+`--comment-type` selects the comment category: `EOL`, `pre`, `post`, `plate`, or
+`repeatable` (case-insensitive). Any other value is rejected with an
+`Invalid comment type` error.
+
+## Equates
+
+The `equate` group (alias `equates`) names scalar operand values so they render
+as symbols in disassembly and decompilation (e.g. `O_RDONLY` in place of `0`):
+
+```bash
+ghidra equate set <name> <value> [--address ADDR --operand N]  # value: decimal or 0x-hex
+ghidra equate get <name>
+ghidra equate list [--filter EXPR] [--limit N]
+ghidra equate delete <name>                                    # alias: rm
+```
+
+`set` creates (or reuses) the named equate for `<value>`; giving `--address` (and
+optionally `--operand`, default 0) binds it to that operand so it shows there.
+Backed by the program's `EquateTable`.

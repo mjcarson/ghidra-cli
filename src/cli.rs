@@ -202,6 +202,30 @@ pub enum Commands {
     /// Rename a symbol (shortcut for `symbol rename`)
     #[command(alias = "mv")]
     Rename(RenameArgs),
+
+    /// Equate operations (name scalar operand values)
+    #[command(subcommand, alias = "equates")]
+    Equate(EquateCommands),
+
+    /// Cross-reference create/delete (read side is `x-ref`)
+    #[command(subcommand, alias = "reference", alias = "references")]
+    Ref(RefCommands),
+
+    /// Entry point operations
+    #[command(
+        subcommand,
+        alias = "entrypoint",
+        alias = "entrypoints",
+        alias = "entry"
+    )]
+    EntryPoint(EntryPointCommands),
+
+    /// Clear (undefine) code units at an address or range
+    Clear(ClearArgs),
+
+    /// Disassemble at an address, following flow
+    #[command(name = "disassemble-at", alias = "disasm-at")]
+    DisassembleAt(DisassembleAtArgs),
 }
 
 #[derive(Args, Clone, Serialize, Deserialize, Debug)]
@@ -339,6 +363,10 @@ pub enum FunctionCommands {
     SetCallingConvention(SetCallingConventionArgs),
     /// Set variable type in a function
     SetVarType(SetVarTypeArgs),
+    /// Rename a variable in a function (keeps its type)
+    SetVarName(SetVarNameArgs),
+    /// Set a boolean function flag (no-return / inline / varargs)
+    SetFlag(SetFlagArgs),
 }
 
 #[derive(Args, Clone, Serialize, Deserialize, Debug)]
@@ -514,6 +542,190 @@ impl SetVarTypeArgs {
             .or(self.positional_target.as_deref())
             .expect("clap should ensure target is provided")
     }
+}
+
+#[derive(Args, Clone, Serialize, Deserialize, Debug)]
+pub struct SetVarNameArgs {
+    /// Function target (name | 0xaddr | FUN_<hex>)
+    #[arg(value_name = "TARGET", required_unless_present = "target")]
+    pub positional_target: Option<String>,
+    #[arg(long = "target", value_name = "TARGET")]
+    pub target: Option<String>,
+    /// Existing variable name to rename
+    #[arg(long = "var")]
+    pub var_name: String,
+    /// New variable name
+    #[arg(long = "new-name")]
+    pub new_name: String,
+    #[arg(long)]
+    pub program: Option<String>,
+    #[arg(long)]
+    pub project: Option<String>,
+}
+
+impl SetVarNameArgs {
+    pub fn resolved_target(&self) -> &str {
+        self.target
+            .as_deref()
+            .or(self.positional_target.as_deref())
+            .expect("clap should ensure target is provided")
+    }
+}
+
+#[derive(Args, Clone, Serialize, Deserialize, Debug)]
+pub struct SetFlagArgs {
+    /// Function target (name | 0xaddr | FUN_<hex>)
+    #[arg(value_name = "TARGET", required_unless_present = "target")]
+    pub positional_target: Option<String>,
+    #[arg(long = "target", value_name = "TARGET")]
+    pub target: Option<String>,
+    /// Flag to set: noreturn | inline | varargs
+    #[arg(long)]
+    pub flag: String,
+    /// Enable (true) or clear (false) the flag; defaults to enabling it
+    #[arg(long, default_value_t = true, action = clap::ArgAction::Set)]
+    pub enabled: bool,
+    #[arg(long)]
+    pub program: Option<String>,
+    #[arg(long)]
+    pub project: Option<String>,
+}
+
+impl SetFlagArgs {
+    pub fn resolved_target(&self) -> &str {
+        self.target
+            .as_deref()
+            .or(self.positional_target.as_deref())
+            .expect("clap should ensure target is provided")
+    }
+}
+
+/// Equate operations (name scalar operand values).
+#[derive(Subcommand, Clone, Serialize, Deserialize, Debug)]
+pub enum EquateCommands {
+    /// Set (create) an equate name for a value, optionally bound to an operand
+    Set(EquateSetArgs),
+    /// Get an equate by name
+    Get(EquateGetArgs),
+    /// List equates
+    #[command(alias = "ls")]
+    List(QueryOptions),
+    /// Delete an equate by name
+    #[command(alias = "rm")]
+    Delete(EquateGetArgs),
+}
+
+#[derive(Args, Clone, Serialize, Deserialize, Debug)]
+pub struct EquateSetArgs {
+    /// Equate name (the symbol shown in place of the value)
+    pub name: String,
+    /// Scalar value the name stands for (decimal or 0x-hex)
+    pub value: String,
+    /// Optional address of the operand to bind the equate to
+    #[arg(long)]
+    pub address: Option<String>,
+    /// Operand index at that address (default 0)
+    #[arg(long, default_value_t = 0)]
+    pub operand: usize,
+    #[arg(long)]
+    pub program: Option<String>,
+    #[arg(long)]
+    pub project: Option<String>,
+}
+
+#[derive(Args, Clone, Serialize, Deserialize, Debug)]
+pub struct EquateGetArgs {
+    pub name: String,
+    #[command(flatten)]
+    pub options: QueryOptions,
+}
+
+/// Cross-reference write operations (the read side is `x-ref`).
+#[derive(Subcommand, Clone, Serialize, Deserialize, Debug)]
+pub enum RefCommands {
+    /// Add a memory reference from one address to another
+    Add(RefAddArgs),
+    /// Delete matching reference(s) between two addresses
+    #[command(alias = "rm")]
+    Delete(RefDeleteArgs),
+}
+
+#[derive(Args, Clone, Serialize, Deserialize, Debug)]
+pub struct RefAddArgs {
+    /// Source address (the reference is FROM here)
+    pub from: String,
+    /// Target address (the reference is TO here)
+    pub to: String,
+    /// Reference type: CALL | JUMP | READ | WRITE | DATA (default DATA)
+    #[arg(long = "type", default_value = "DATA")]
+    pub ref_type: String,
+    /// Operand index on the source (default 0)
+    #[arg(long, default_value_t = 0)]
+    pub operand: usize,
+    #[arg(long)]
+    pub program: Option<String>,
+    #[arg(long)]
+    pub project: Option<String>,
+}
+
+#[derive(Args, Clone, Serialize, Deserialize, Debug)]
+pub struct RefDeleteArgs {
+    /// Source address
+    pub from: String,
+    /// Target address
+    pub to: String,
+    /// Only delete a reference on this operand index (default: any)
+    #[arg(long)]
+    pub operand: Option<usize>,
+    #[arg(long)]
+    pub program: Option<String>,
+    #[arg(long)]
+    pub project: Option<String>,
+}
+
+/// Entry point operations.
+#[derive(Subcommand, Clone, Serialize, Deserialize, Debug)]
+pub enum EntryPointCommands {
+    /// Mark an address as a program entry point
+    Add(EntryPointAddrArgs),
+    /// Remove an entry point marking
+    #[command(alias = "rm")]
+    Remove(EntryPointAddrArgs),
+    /// List entry points
+    #[command(alias = "ls")]
+    List(QueryOptions),
+}
+
+#[derive(Args, Clone, Serialize, Deserialize, Debug)]
+pub struct EntryPointAddrArgs {
+    pub address: String,
+    #[arg(long)]
+    pub program: Option<String>,
+    #[arg(long)]
+    pub project: Option<String>,
+}
+
+#[derive(Args, Clone, Serialize, Deserialize, Debug)]
+pub struct ClearArgs {
+    /// Address to clear (undefine) at
+    pub address: String,
+    /// Number of address units to clear (default 1)
+    #[arg(long, default_value_t = 1)]
+    pub length: u64,
+    #[arg(long)]
+    pub program: Option<String>,
+    #[arg(long)]
+    pub project: Option<String>,
+}
+
+#[derive(Args, Clone, Serialize, Deserialize, Debug)]
+pub struct DisassembleAtArgs {
+    /// Address to begin disassembly at
+    pub address: String,
+    #[arg(long)]
+    pub program: Option<String>,
+    #[arg(long)]
+    pub project: Option<String>,
 }
 
 #[derive(Subcommand, Clone, Serialize, Deserialize, Debug)]
@@ -1225,5 +1437,85 @@ mod tests {
             }
             _ => panic!("expected function get command"),
         }
+    }
+
+    #[test]
+    fn parses_equate_set() {
+        let cli = Cli::try_parse_from(["ghidra", "equate", "set", "O_RDONLY", "0x0"])
+            .expect("equate set should parse");
+        match cli.command {
+            Commands::Equate(EquateCommands::Set(args)) => {
+                assert_eq!(args.name, "O_RDONLY");
+                assert_eq!(args.value, "0x0");
+                assert_eq!(args.operand, 0);
+            }
+            _ => panic!("expected equate set command"),
+        }
+    }
+
+    #[test]
+    fn parses_function_set_flag_and_var_name() {
+        let cli = Cli::try_parse_from([
+            "ghidra", "function", "set-flag", "main", "--flag", "noreturn",
+        ])
+        .expect("function set-flag should parse");
+        match cli.command {
+            Commands::Function(FunctionCommands::SetFlag(args)) => {
+                assert_eq!(args.resolved_target(), "main");
+                assert_eq!(args.flag, "noreturn");
+                assert!(args.enabled, "flag enables by default");
+            }
+            _ => panic!("expected function set-flag command"),
+        }
+
+        let cli = Cli::try_parse_from([
+            "ghidra",
+            "function",
+            "set-var-name",
+            "add_two",
+            "--var",
+            "iVar1",
+            "--new-name",
+            "counter",
+        ])
+        .expect("function set-var-name should parse");
+        match cli.command {
+            Commands::Function(FunctionCommands::SetVarName(args)) => {
+                assert_eq!(args.resolved_target(), "add_two");
+                assert_eq!(args.var_name, "iVar1");
+                assert_eq!(args.new_name, "counter");
+            }
+            _ => panic!("expected function set-var-name command"),
+        }
+    }
+
+    #[test]
+    fn parses_ref_and_clear_and_disassemble_at() {
+        let cli = Cli::try_parse_from([
+            "ghidra", "ref", "add", "0x401000", "0x402000", "--type", "CALL",
+        ])
+        .expect("ref add should parse");
+        match cli.command {
+            Commands::Ref(RefCommands::Add(args)) => {
+                assert_eq!(args.from, "0x401000");
+                assert_eq!(args.to, "0x402000");
+                assert_eq!(args.ref_type, "CALL");
+            }
+            _ => panic!("expected ref add command"),
+        }
+
+        let cli = Cli::try_parse_from(["ghidra", "clear", "0x401000", "--length", "4"])
+            .expect("clear should parse");
+        match cli.command {
+            Commands::Clear(args) => {
+                assert_eq!(args.address, "0x401000");
+                assert_eq!(args.length, 4);
+            }
+            _ => panic!("expected clear command"),
+        }
+
+        let cli = Cli::try_parse_from(["ghidra", "disassemble-at", "0x401000"])
+            .expect("disassemble-at should parse");
+        assert!(matches!(cli.command, Commands::DisassembleAt(_)));
     }
 }

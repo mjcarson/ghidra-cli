@@ -69,10 +69,12 @@ exists.
 
 ## Testing
 
-- A subset of `test_disasm_*` integration tests can fail on certain
-  binary/Ghidra-version combinations because the resolved `main` address lands
-  on data or unanalyzed code. These are environmental, not a defect in path
-  resolution, and are tracked for a more robust fixture.
+- A subset of `test_disasm_*` integration tests (and
+  `test_diff_programs_native_shape`) can fail on certain binary/Ghidra-version
+  combinations because the resolved `main` address lands on data or unanalyzed
+  code, or the fixture's second program differs from the harness's expectation.
+  These are environmental fixture issues, not defects in the commands, and are
+  tracked for a more robust fixture.
 - Integration tests require a working Ghidra install by design:
   `require_ghidra!()` panics when `ghidra doctor` fails — tests must fail loudly
   rather than skip (see `AGENTS.md`).

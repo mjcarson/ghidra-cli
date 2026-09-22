@@ -250,6 +250,23 @@ public class GhidraCliBridge extends GhidraScript {
             case "function_set_return_type": return handleFunctionSetReturnType(args);
             case "function_set_calling_convention": return handleFunctionSetCallingConvention(args);
             case "set_var_type":    return handleSetVarType(args);
+            case "set_var_name":    return handleSetVarName(args);
+            case "function_set_flag": return handleFunctionSetFlag(args);
+            // Equate commands
+            case "equate_set":      return handleEquateSet(args);
+            case "equate_get":      return handleEquateGet(args);
+            case "equate_list":     return handleEquateList(args);
+            case "equate_delete":   return handleEquateDelete(args);
+            // Listing edits
+            case "clear_listing":   return handleClearListing(args);
+            case "disassemble":     return handleDisassembleAt(args);
+            // References (write side)
+            case "ref_add":         return handleRefAdd(args);
+            case "ref_delete":      return handleRefDelete(args);
+            // Entry points
+            case "entrypoint_add":     return handleEntryPointAdd(args);
+            case "entrypoint_remove":  return handleEntryPointRemove(args);
+            case "entrypoint_list":    return handleEntryPointList(args);
             // Comment commands
             case "comment_list":    return handleCommentList(args);
             case "comment_get":     return handleCommentGet(args);
@@ -453,6 +470,18 @@ public class GhidraCliBridge extends GhidraScript {
     private boolean getArgBool(JsonObject args, String key, boolean defaultVal) {
         if (args == null || !args.has(key) || args.get(key).isJsonNull()) return defaultVal;
         return args.get(key).getAsBoolean();
+    }
+
+    // Read a long arg that may arrive as a JSON number or as a decimal/hex
+    // ("0x..") string. Returns defaultVal when absent; throws NumberFormatException
+    // on an unparseable string so callers can surface a clear error.
+    private long getArgLong(JsonObject args, String key, long defaultVal) {
+        if (args == null || !args.has(key) || args.get(key).isJsonNull()) return defaultVal;
+        com.google.gson.JsonElement el = args.get(key);
+        if (el.getAsJsonPrimitive().isNumber()) return el.getAsLong();
+        String s = el.getAsString().trim();
+        if (s.toLowerCase().startsWith("0x")) return Long.parseLong(s.substring(2), 16);
+        return Long.parseLong(s);
     }
 
     // --- Command Handlers (M1: Core) ---
@@ -2903,15 +2932,452 @@ public class GhidraCliBridge extends GhidraScript {
         }
     }
 
+    // Rename a decompiler variable (local or parameter) by name, preserving its
+    // current data type. Mirrors handleSetVarType but calls updateDBVariable with
+    // the new name and the existing type.
+    private JsonObject handleSetVarName(JsonObject args) {
+        if (currentProgram == null) return errorResult("No program loaded");
+        String funcTarget = getArgString(args, "function");
+        String varName = getArgString(args, "var_name");
+        String newName = getArgString(args, "new_name");
+        if (funcTarget == null || funcTarget.isEmpty()) return errorResult("Function target required");
+        if (varName == null || varName.isEmpty()) return errorResult("Variable name required (--var)");
+        if (newName == null || newName.isEmpty()) return errorResult("New name required (--new-name)");
+
+        try {
+            Function func = findFunctionByNameOrAddress(funcTarget);
+            if (func == null) return errorResult(buildFunctionTargetHint(funcTarget));
+
+            DecompInterface decompiler = new DecompInterface();
+            try {
+                if (!decompiler.openProgram(currentProgram))
+                    return errorResult("Could not open program in decompiler for " + func.getName());
+                TaskMonitor mon = new ConsoleTaskMonitor();
+                DecompileResults results = decompiler.decompileFunction(func, decompileTimeoutSecs(), mon);
+                if (!results.decompileCompleted())
+                    return errorResult(decompileFailureMessage(func, results));
+
+                ghidra.program.model.pcode.HighFunction highFunc = results.getHighFunction();
+                if (highFunc == null)
+                    return errorResult("Could not get high-level function representation");
+
+                ghidra.program.model.pcode.LocalSymbolMap lsm = highFunc.getLocalSymbolMap();
+                ghidra.program.model.pcode.HighSymbol targetSym = null;
+                Iterator<ghidra.program.model.pcode.HighSymbol> symIter = lsm.getSymbols();
+                while (symIter.hasNext()) {
+                    ghidra.program.model.pcode.HighSymbol sym = symIter.next();
+                    if (sym.getName().equals(varName)) { targetSym = sym; break; }
+                }
+                if (targetSym == null)
+                    return errorResult("Variable not found: " + varName + " in function " + func.getName());
+
+                int txId = currentProgram.startTransaction("Rename variable");
+                try {
+                    // Passing the existing DataType keeps the type; only the name changes.
+                    HighFunctionDBUtil.updateDBVariable(targetSym, newName,
+                        targetSym.getDataType(), SourceType.USER_DEFINED);
+                    currentProgram.endTransaction(txId, true);
+                } catch (Exception e) {
+                    currentProgram.endTransaction(txId, false);
+                    throw e;
+                }
+
+                JsonObject result = new JsonObject();
+                result.addProperty("status", "renamed");
+                result.addProperty("function", func.getName());
+                result.addProperty("old_name", varName);
+                result.addProperty("new_name", newName);
+                return result;
+            } finally {
+                decompiler.dispose();
+            }
+        } catch (Exception e) {
+            return errorResult("Failed to rename variable: " + e.getMessage());
+        }
+    }
+
+    // --- Equate Handlers ---
+    // Equates name a scalar value at an instruction operand, so the value renders
+    // as a symbol in disassembly/decompilation (e.g. O_RDONLY for 0). Backed by
+    // the program's EquateTable.
+
+    private JsonObject handleEquateSet(JsonObject args) {
+        if (currentProgram == null) return errorResult("No program loaded");
+        String name = getArgString(args, "name");
+        if (name == null || name.isEmpty()) return errorResult("Equate name required");
+        long value;
+        try {
+            value = getArgLong(args, "value", Long.MIN_VALUE);
+        } catch (NumberFormatException nfe) {
+            return errorResult("Invalid equate value: " + getArgString(args, "value"));
+        }
+        if (value == Long.MIN_VALUE && !args.has("value"))
+            return errorResult("Equate value required");
+
+        // Optional binding to a specific operand so the equate shows there.
+        String addressStr = getArgString(args, "address");
+        int opIndex = getArgInt(args, "operand", 0);
+
+        try {
+            ghidra.program.model.symbol.EquateTable et = currentProgram.getEquateTable();
+            int txId = currentProgram.startTransaction("Set equate");
+            try {
+                ghidra.program.model.symbol.Equate eq = et.getEquate(name);
+                if (eq == null) eq = et.createEquate(name, value);
+                if (addressStr != null && !addressStr.isEmpty()) {
+                    Address addr = resolveAddress(addressStr);
+                    if (addr == null) {
+                        currentProgram.endTransaction(txId, false);
+                        return errorResult("Invalid address: " + addressStr);
+                    }
+                    eq.addReference(addr, opIndex);
+                }
+                currentProgram.endTransaction(txId, true);
+            } catch (Exception e) {
+                currentProgram.endTransaction(txId, false);
+                throw e;
+            }
+
+            JsonObject result = new JsonObject();
+            result.addProperty("status", "set");
+            result.addProperty("name", name);
+            result.addProperty("value", value);
+            return result;
+        } catch (Exception e) {
+            return errorResult("Failed to set equate: " + e.getMessage());
+        }
+    }
+
+    private JsonObject handleEquateGet(JsonObject args) {
+        if (currentProgram == null) return errorResult("No program loaded");
+        String name = getArgString(args, "name");
+        if (name == null || name.isEmpty()) return errorResult("Equate name required");
+        ghidra.program.model.symbol.Equate eq = currentProgram.getEquateTable().getEquate(name);
+        if (eq == null) return errorResult("Equate not found: " + name);
+        return equateToJson(eq);
+    }
+
+    private JsonObject handleEquateList(JsonObject args) {
+        if (currentProgram == null) return errorResult("No program loaded");
+        int limit = getArgInt(args, "limit", 0);
+        String nameFilter = getArgString(args, "filter");
+
+        JsonArray equates = new JsonArray();
+        int count = 0;
+        Iterator<ghidra.program.model.symbol.Equate> it =
+            currentProgram.getEquateTable().getEquates();
+        while (it.hasNext()) {
+            if (limit > 0 && count >= limit) break;
+            ghidra.program.model.symbol.Equate eq = it.next();
+            if (nameFilter != null && !eq.getName().toLowerCase().contains(nameFilter.toLowerCase()))
+                continue;
+            equates.add(equateToJson(eq));
+            count++;
+        }
+        JsonObject result = new JsonObject();
+        result.add("equates", equates);
+        result.addProperty("count", equates.size());
+        return result;
+    }
+
+    private JsonObject handleEquateDelete(JsonObject args) {
+        if (currentProgram == null) return errorResult("No program loaded");
+        String name = getArgString(args, "name");
+        if (name == null || name.isEmpty()) return errorResult("Equate name required");
+        try {
+            ghidra.program.model.symbol.EquateTable et = currentProgram.getEquateTable();
+            if (et.getEquate(name) == null) return errorResult("Equate not found: " + name);
+            int txId = currentProgram.startTransaction("Delete equate");
+            try {
+                et.removeEquate(name);
+                currentProgram.endTransaction(txId, true);
+            } catch (Exception e) {
+                currentProgram.endTransaction(txId, false);
+                throw e;
+            }
+            JsonObject result = new JsonObject();
+            result.addProperty("status", "deleted");
+            result.addProperty("name", name);
+            return result;
+        } catch (Exception e) {
+            return errorResult("Failed to delete equate: " + e.getMessage());
+        }
+    }
+
+    private JsonObject equateToJson(ghidra.program.model.symbol.Equate eq) {
+        JsonObject o = new JsonObject();
+        o.addProperty("name", eq.getName());
+        o.addProperty("value", eq.getValue());
+        o.addProperty("references", eq.getReferenceCount());
+        return o;
+    }
+
+    // --- Listing edit handlers: clear (undefine) + disassemble ---
+
+    // Undefine code units over [address, address+length-1] (default 1 unit) so
+    // the bytes can be re-typed or re-disassembled. Wraps Listing.clearCodeUnits.
+    private JsonObject handleClearListing(JsonObject args) {
+        if (currentProgram == null) return errorResult("No program loaded");
+        String addressStr = getArgString(args, "address");
+        if (addressStr == null || addressStr.isEmpty()) return errorResult("Address required");
+        long length = getArgLong(args, "length", 1);
+        if (length < 1) length = 1;
+        try {
+            Address addr = resolveAddress(addressStr);
+            if (addr == null) return errorResult("Invalid address: " + addressStr);
+            Address end = addr.add(length - 1);
+            int txId = currentProgram.startTransaction("Clear listing");
+            try {
+                currentProgram.getListing().clearCodeUnits(addr, end, false);
+                currentProgram.endTransaction(txId, true);
+            } catch (Exception e) {
+                currentProgram.endTransaction(txId, false);
+                throw e;
+            }
+            JsonObject result = new JsonObject();
+            result.addProperty("status", "cleared");
+            result.addProperty("address", addr.toString());
+            result.addProperty("length", length);
+            return result;
+        } catch (Exception e) {
+            return errorResult("Failed to clear listing: " + e.getMessage());
+        }
+    }
+
+    // Disassemble starting at an address, following flow. Wraps DisassembleCommand.
+    private JsonObject handleDisassembleAt(JsonObject args) {
+        if (currentProgram == null) return errorResult("No program loaded");
+        String addressStr = getArgString(args, "address");
+        if (addressStr == null || addressStr.isEmpty()) return errorResult("Address required");
+        try {
+            Address addr = resolveAddress(addressStr);
+            if (addr == null) return errorResult("Invalid address: " + addressStr);
+            int txId = currentProgram.startTransaction("Disassemble");
+            boolean ok;
+            try {
+                ghidra.app.cmd.disassemble.DisassembleCommand cmd =
+                    new ghidra.app.cmd.disassemble.DisassembleCommand(addr, null, true);
+                ok = cmd.applyTo(currentProgram, monitor);
+                currentProgram.endTransaction(txId, ok);
+                if (!ok) return errorResult("Disassembly failed at " + addressStr
+                    + ": " + cmd.getStatusMsg());
+            } catch (Exception e) {
+                currentProgram.endTransaction(txId, false);
+                throw e;
+            }
+            JsonObject result = new JsonObject();
+            result.addProperty("status", "disassembled");
+            result.addProperty("address", addr.toString());
+            return result;
+        } catch (Exception e) {
+            return errorResult("Failed to disassemble: " + e.getMessage());
+        }
+    }
+
+    // --- Function flag handlers (no-return / inline / varargs / thunk) ---
+
+    private JsonObject handleFunctionSetFlag(JsonObject args) {
+        if (currentProgram == null) return errorResult("No program loaded");
+        String target = getArgString(args, "target");
+        String flag = getArgString(args, "flag");
+        boolean enabled = getArgBool(args, "enabled", true);
+        if (target == null || target.isEmpty()) return errorResult("Function target required");
+        if (flag == null || flag.isEmpty()) return errorResult("Flag required");
+
+        Function func = findFunctionByNameOrAddress(target);
+        if (func == null) return errorResult(buildFunctionTargetHint(target));
+
+        try {
+            int txId = currentProgram.startTransaction("Set function flag");
+            try {
+                switch (flag.toLowerCase()) {
+                    case "noreturn": func.setNoReturn(enabled); break;
+                    case "inline":   func.setInline(enabled); break;
+                    case "varargs":  func.setVarArgs(enabled); break;
+                    default:
+                        currentProgram.endTransaction(txId, false);
+                        return errorResult("Unknown flag: " + flag
+                            + " (supported: noreturn, inline, varargs)");
+                }
+                currentProgram.endTransaction(txId, true);
+            } catch (Exception e) {
+                currentProgram.endTransaction(txId, false);
+                throw e;
+            }
+            JsonObject result = new JsonObject();
+            result.addProperty("status", "updated");
+            result.addProperty("function", func.getName());
+            result.addProperty("flag", flag.toLowerCase());
+            result.addProperty("enabled", enabled);
+            return result;
+        } catch (Exception e) {
+            return errorResult("Failed to set function flag: " + e.getMessage());
+        }
+    }
+
+    // --- Reference handlers (create / delete) ---
+
+    private ghidra.program.model.symbol.RefType resolveRefType(String s) {
+        if (s == null) return ghidra.program.model.symbol.RefType.DATA;
+        switch (s.toUpperCase()) {
+            case "CALL":              return ghidra.program.model.symbol.RefType.UNCONDITIONAL_CALL;
+            case "JUMP":              return ghidra.program.model.symbol.RefType.UNCONDITIONAL_JUMP;
+            case "READ":              return ghidra.program.model.symbol.RefType.READ;
+            case "WRITE":             return ghidra.program.model.symbol.RefType.WRITE;
+            case "DATA":              return ghidra.program.model.symbol.RefType.DATA;
+            default:                  return null;
+        }
+    }
+
+    private JsonObject handleRefAdd(JsonObject args) {
+        if (currentProgram == null) return errorResult("No program loaded");
+        String fromStr = getArgString(args, "from");
+        String toStr = getArgString(args, "to");
+        if (fromStr == null || toStr == null) return errorResult("from and to addresses required");
+        int opIndex = getArgInt(args, "operand", 0);
+        ghidra.program.model.symbol.RefType refType = resolveRefType(getArgString(args, "type"));
+        if (refType == null)
+            return errorResult("Unknown reference type (supported: CALL, JUMP, READ, WRITE, DATA)");
+        try {
+            Address from = resolveAddress(fromStr);
+            Address to = resolveAddress(toStr);
+            if (from == null) return errorResult("Invalid from address: " + fromStr);
+            if (to == null) return errorResult("Invalid to address: " + toStr);
+            int txId = currentProgram.startTransaction("Add reference");
+            try {
+                currentProgram.getReferenceManager().addMemoryReference(
+                    from, to, refType, SourceType.USER_DEFINED, opIndex);
+                currentProgram.endTransaction(txId, true);
+            } catch (Exception e) {
+                currentProgram.endTransaction(txId, false);
+                throw e;
+            }
+            JsonObject result = new JsonObject();
+            result.addProperty("status", "added");
+            result.addProperty("from", from.toString());
+            result.addProperty("to", to.toString());
+            return result;
+        } catch (Exception e) {
+            return errorResult("Failed to add reference: " + e.getMessage());
+        }
+    }
+
+    private JsonObject handleRefDelete(JsonObject args) {
+        if (currentProgram == null) return errorResult("No program loaded");
+        String fromStr = getArgString(args, "from");
+        String toStr = getArgString(args, "to");
+        if (fromStr == null || toStr == null) return errorResult("from and to addresses required");
+        int opIndex = getArgInt(args, "operand", -1);
+        try {
+            Address from = resolveAddress(fromStr);
+            Address to = resolveAddress(toStr);
+            if (from == null) return errorResult("Invalid from address: " + fromStr);
+            if (to == null) return errorResult("Invalid to address: " + toStr);
+            ghidra.program.model.symbol.ReferenceManager rm = currentProgram.getReferenceManager();
+            int removed = 0;
+            int txId = currentProgram.startTransaction("Delete reference");
+            try {
+                for (ghidra.program.model.symbol.Reference ref : rm.getReferencesFrom(from)) {
+                    if (!ref.getToAddress().equals(to)) continue;
+                    if (opIndex >= 0 && ref.getOperandIndex() != opIndex) continue;
+                    rm.delete(ref);
+                    removed++;
+                }
+                currentProgram.endTransaction(txId, true);
+            } catch (Exception e) {
+                currentProgram.endTransaction(txId, false);
+                throw e;
+            }
+            JsonObject result = new JsonObject();
+            result.addProperty("status", removed > 0 ? "deleted" : "not_found");
+            result.addProperty("from", from.toString());
+            result.addProperty("to", to.toString());
+            result.addProperty("removed", removed);
+            return result;
+        } catch (Exception e) {
+            return errorResult("Failed to delete reference: " + e.getMessage());
+        }
+    }
+
+    // --- Entry point handlers (add / remove / list) ---
+
+    private JsonObject handleEntryPointAdd(JsonObject args) {
+        if (currentProgram == null) return errorResult("No program loaded");
+        String addressStr = getArgString(args, "address");
+        if (addressStr == null || addressStr.isEmpty()) return errorResult("Address required");
+        try {
+            Address addr = resolveAddress(addressStr);
+            if (addr == null) return errorResult("Invalid address: " + addressStr);
+            int txId = currentProgram.startTransaction("Add entry point");
+            try {
+                currentProgram.getSymbolTable().addExternalEntryPoint(addr);
+                currentProgram.endTransaction(txId, true);
+            } catch (Exception e) {
+                currentProgram.endTransaction(txId, false);
+                throw e;
+            }
+            JsonObject result = new JsonObject();
+            result.addProperty("status", "added");
+            result.addProperty("address", addr.toString());
+            return result;
+        } catch (Exception e) {
+            return errorResult("Failed to add entry point: " + e.getMessage());
+        }
+    }
+
+    private JsonObject handleEntryPointRemove(JsonObject args) {
+        if (currentProgram == null) return errorResult("No program loaded");
+        String addressStr = getArgString(args, "address");
+        if (addressStr == null || addressStr.isEmpty()) return errorResult("Address required");
+        try {
+            Address addr = resolveAddress(addressStr);
+            if (addr == null) return errorResult("Invalid address: " + addressStr);
+            int txId = currentProgram.startTransaction("Remove entry point");
+            try {
+                currentProgram.getSymbolTable().removeExternalEntryPoint(addr);
+                currentProgram.endTransaction(txId, true);
+            } catch (Exception e) {
+                currentProgram.endTransaction(txId, false);
+                throw e;
+            }
+            JsonObject result = new JsonObject();
+            result.addProperty("status", "removed");
+            result.addProperty("address", addr.toString());
+            return result;
+        } catch (Exception e) {
+            return errorResult("Failed to remove entry point: " + e.getMessage());
+        }
+    }
+
+    private JsonObject handleEntryPointList(JsonObject args) {
+        if (currentProgram == null) return errorResult("No program loaded");
+        JsonArray entries = new JsonArray();
+        ghidra.program.model.address.AddressIterator it =
+            currentProgram.getSymbolTable().getExternalEntryPointIterator();
+        while (it.hasNext()) {
+            Address addr = it.next();
+            JsonObject o = new JsonObject();
+            o.addProperty("address", addr.toString());
+            Function f = currentProgram.getFunctionManager().getFunctionAt(addr);
+            if (f != null) o.addProperty("name", f.getName());
+            entries.add(o);
+        }
+        JsonObject result = new JsonObject();
+        result.add("entry_points", entries);
+        result.addProperty("count", entries.size());
+        return result;
+    }
+
     // --- Comment Handlers ---
 
     private int resolveCommentType(String typeStr) {
         if (typeStr == null) return CodeUnit.EOL_COMMENT;
         switch (typeStr.toUpperCase()) {
-            case "PRE":   return CodeUnit.PRE_COMMENT;
-            case "POST":  return CodeUnit.POST_COMMENT;
-            case "PLATE": return CodeUnit.PLATE_COMMENT;
-            default:      return CodeUnit.EOL_COMMENT;
+            case "PRE":        return CodeUnit.PRE_COMMENT;
+            case "POST":       return CodeUnit.POST_COMMENT;
+            case "PLATE":      return CodeUnit.PLATE_COMMENT;
+            case "REPEATABLE": return CodeUnit.REPEATABLE_COMMENT;
+            default:           return CodeUnit.EOL_COMMENT;
         }
     }
 
@@ -2930,9 +3396,10 @@ public class GhidraCliBridge extends GhidraScript {
             {CodeUnit.EOL_COMMENT},
             {CodeUnit.PRE_COMMENT},
             {CodeUnit.POST_COMMENT},
-            {CodeUnit.PLATE_COMMENT}
+            {CodeUnit.PLATE_COMMENT},
+            {CodeUnit.REPEATABLE_COMMENT}
         };
-        String[] commentNames = {"EOL", "PRE", "POST", "PLATE"};
+        String[] commentNames = {"EOL", "PRE", "POST", "PLATE", "REPEATABLE"};
 
         for (MemoryBlock block : memory.getBlocks()) {
             if (limit > 0 && count >= limit) break;
@@ -3030,9 +3497,9 @@ public class GhidraCliBridge extends GhidraScript {
             Address addr = currentProgram.getAddressFactory().getAddress(addressStr);
             if (addr == null) return errorResult("Invalid address: " + addressStr);
 
-            Set<String> validTypes = new HashSet<>(Arrays.asList("EOL", "PRE", "POST", "PLATE"));
+            Set<String> validTypes = new HashSet<>(Arrays.asList("EOL", "PRE", "POST", "PLATE", "REPEATABLE"));
             if (!validTypes.contains(commentTypeStr.toUpperCase())) {
-                return errorResult("Invalid comment type: " + commentTypeStr + ". Must be one of: EOL, PRE, POST, PLATE");
+                return errorResult("Invalid comment type: " + commentTypeStr + ". Must be one of: EOL, PRE, POST, PLATE, REPEATABLE");
             }
 
             int commentType = resolveCommentType(commentTypeStr);

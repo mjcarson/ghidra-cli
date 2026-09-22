@@ -242,6 +242,8 @@ ghidra function set-signature TARGET --signature "int foo(int x, char *y)" [--pr
 ghidra function set-return-type TARGET --type TYPE [--project P] [--program PROG]
 ghidra function set-calling-convention TARGET --convention CC [--project P] [--program PROG]
 ghidra function set-var-type TARGET --var VARNAME --type TYPE [--project P] [--program PROG]
+ghidra function set-var-name TARGET --var VARNAME --new-name NEW [--project P] [--program PROG]
+ghidra function set-flag TARGET --flag noreturn|inline|varargs [--enabled true|false]
 ```
 
 ### Decompile & Disassemble (top-level shortcuts)
@@ -284,6 +286,29 @@ ghidra rename OLD NEW [--project P] [--program PROG]   # top-level shortcut for 
 ghidra x-ref to ADDRESS   [QUERY_OPTS]     # aliases: xref, xrefs, crossref, crossrefs
 ghidra x-ref from ADDRESS [QUERY_OPTS]
 ghidra x-ref list TARGET  [QUERY_OPTS]     # list cross-references
+
+# Write side (create/delete references) — aliases: reference, references
+ghidra ref add FROM TO [--type CALL|JUMP|READ|WRITE|DATA] [--operand N]
+ghidra ref delete FROM TO [--operand N]    # alias: rm
+```
+
+### Equate Operations
+
+```bash
+ghidra equate set NAME VALUE [--address ADDR --operand N]   # alias: equates; VALUE decimal or 0x-hex
+ghidra equate get NAME [QUERY_OPTS]
+ghidra equate list [QUERY_OPTS]
+ghidra equate delete NAME [QUERY_OPTS]                      # alias: rm
+```
+
+### Listing Edits & Entry Points
+
+```bash
+ghidra clear ADDRESS [--length N]           # undefine code units so they can be re-typed/disassembled
+ghidra disassemble-at ADDRESS               # disassemble here, following flow (alias: disasm-at)
+ghidra entry-point add ADDRESS              # aliases: entrypoint, entry
+ghidra entry-point remove ADDRESS           # alias: rm
+ghidra entry-point list [QUERY_OPTS]        # alias: ls
 ```
 
 ### Type Operations
@@ -311,7 +336,7 @@ end of the struct.
 ```bash
 ghidra comment list [QUERY_OPTS]           # alias: comments
 ghidra comment get ADDRESS [QUERY_OPTS]
-ghidra comment set ADDRESS TEXT [--comment-type TYPE] [--project P] [--program PROG]   # TYPE: EOL, pre, post, plate
+ghidra comment set ADDRESS TEXT [--comment-type TYPE] [--project P] [--program PROG]   # TYPE: EOL, pre, post, plate, repeatable
 ghidra comment delete ADDRESS [QUERY_OPTS]
 ```
 

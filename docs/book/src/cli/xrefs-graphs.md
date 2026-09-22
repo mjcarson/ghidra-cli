@@ -12,6 +12,18 @@ ghidra x-ref list <target>     # all references at/for a target
 
 Targets accept a name, address, or `FUN_<hex>` (positional or `--target`).
 
+The `ref` group (aliases `reference`, `references`) is the write side — it
+creates and deletes references (the `x-ref` group only reads them):
+
+```bash
+ghidra ref add <from> <to> [--type TYPE] [--operand N]   # TYPE: CALL|JUMP|READ|WRITE|DATA (default DATA)
+ghidra ref delete <from> <to> [--operand N]              # alias: rm
+```
+
+`ref add` creates a memory reference from `<from>` to `<to>` (useful for fixing a
+missed computed call/jump). `ref delete` removes matching references between the
+two addresses, optionally limited to a specific operand index.
+
 ## Call graphs
 
 The `graph` group (aliases `callgraph`, `cg`):

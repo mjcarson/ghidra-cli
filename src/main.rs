@@ -143,6 +143,11 @@ fn requires_bridge(command: &Commands) -> bool {
             | Commands::Stats(_)
             | Commands::Program(_)
             | Commands::Rename(_)
+            | Commands::Equate(_)
+            | Commands::Ref(_)
+            | Commands::EntryPoint(_)
+            | Commands::Clear(_)
+            | Commands::DisassembleAt(_)
     )
 }
 
@@ -168,6 +173,8 @@ fn extract_project_from_command(command: &Commands) -> Option<String> {
             cli::FunctionCommands::SetReturnType(args) => args.project.clone(),
             cli::FunctionCommands::SetCallingConvention(args) => args.project.clone(),
             cli::FunctionCommands::SetVarType(args) => args.project.clone(),
+            cli::FunctionCommands::SetVarName(args) => args.project.clone(),
+            cli::FunctionCommands::SetFlag(args) => args.project.clone(),
         },
         Commands::Strings(cmd) => match cmd {
             cli::StringsCommands::List(opts) => opts.project.clone(),
@@ -254,6 +261,23 @@ fn extract_project_from_command(command: &Commands) -> Option<String> {
         },
         Commands::Batch(args) => args.project.clone(),
         Commands::Rename(args) => args.project.clone(),
+        Commands::Equate(cmd) => match cmd {
+            cli::EquateCommands::Set(args) => args.project.clone(),
+            cli::EquateCommands::Get(args) => args.options.project.clone(),
+            cli::EquateCommands::List(opts) => opts.project.clone(),
+            cli::EquateCommands::Delete(args) => args.options.project.clone(),
+        },
+        Commands::Ref(cmd) => match cmd {
+            cli::RefCommands::Add(args) => args.project.clone(),
+            cli::RefCommands::Delete(args) => args.project.clone(),
+        },
+        Commands::EntryPoint(cmd) => match cmd {
+            cli::EntryPointCommands::Add(args) => args.project.clone(),
+            cli::EntryPointCommands::Remove(args) => args.project.clone(),
+            cli::EntryPointCommands::List(opts) => opts.project.clone(),
+        },
+        Commands::Clear(args) => args.project.clone(),
+        Commands::DisassembleAt(args) => args.project.clone(),
         _ => None,
     }
 }
@@ -281,6 +305,8 @@ fn extract_program_from_command(command: &Commands) -> Option<String> {
             cli::FunctionCommands::SetReturnType(args) => args.program.clone(),
             cli::FunctionCommands::SetCallingConvention(args) => args.program.clone(),
             cli::FunctionCommands::SetVarType(args) => args.program.clone(),
+            cli::FunctionCommands::SetVarName(args) => args.program.clone(),
+            cli::FunctionCommands::SetFlag(args) => args.program.clone(),
         },
         Commands::Strings(cmd) => match cmd {
             cli::StringsCommands::List(opts) => opts.program.clone(),
@@ -363,6 +389,23 @@ fn extract_program_from_command(command: &Commands) -> Option<String> {
         },
         Commands::Batch(args) => args.program.clone(),
         Commands::Rename(args) => args.program.clone(),
+        Commands::Equate(cmd) => match cmd {
+            cli::EquateCommands::Set(args) => args.program.clone(),
+            cli::EquateCommands::Get(args) => args.options.program.clone(),
+            cli::EquateCommands::List(opts) => opts.program.clone(),
+            cli::EquateCommands::Delete(args) => args.options.program.clone(),
+        },
+        Commands::Ref(cmd) => match cmd {
+            cli::RefCommands::Add(args) => args.program.clone(),
+            cli::RefCommands::Delete(args) => args.program.clone(),
+        },
+        Commands::EntryPoint(cmd) => match cmd {
+            cli::EntryPointCommands::Add(args) => args.program.clone(),
+            cli::EntryPointCommands::Remove(args) => args.program.clone(),
+            cli::EntryPointCommands::List(opts) => opts.program.clone(),
+        },
+        Commands::Clear(args) => args.program.clone(),
+        Commands::DisassembleAt(args) => args.program.clone(),
         _ => None,
     }
 }
@@ -445,6 +488,13 @@ fn extract_query_options(command: &Commands) -> Option<QueryOptions> {
             cli::FindCommands::Function(args) => Some(args.options.clone()),
             cli::FindCommands::Calls(args) => Some(args.options.clone()),
         },
+        Commands::Equate(cmd) => match cmd {
+            cli::EquateCommands::List(opts) => Some(opts.clone()),
+            cli::EquateCommands::Get(args) => Some(args.options.clone()),
+            cli::EquateCommands::Delete(args) => Some(args.options.clone()),
+            _ => None,
+        },
+        Commands::EntryPoint(cli::EntryPointCommands::List(opts)) => Some(opts.clone()),
         _ => None,
     }
 }
@@ -865,6 +915,22 @@ fn execute_via_bridge(
                         "type_name": args.type_name,
                     })),
                 ),
+                FunctionCommands::SetVarName(args) => client.send_command(
+                    "set_var_name",
+                    Some(json!({
+                        "function": args.resolved_target(),
+                        "var_name": args.var_name,
+                        "new_name": args.new_name,
+                    })),
+                ),
+                FunctionCommands::SetFlag(args) => client.send_command(
+                    "function_set_flag",
+                    Some(json!({
+                        "target": args.resolved_target(),
+                        "flag": args.flag,
+                        "enabled": args.enabled,
+                    })),
+                ),
             }
         }
         Commands::Strings(cmd) => {
@@ -1160,6 +1226,78 @@ fn execute_via_bridge(
         }
         Commands::Stats(_) => client.stats(),
         Commands::Rename(args) => client.symbol_rename(&args.old_name, &args.new_name),
+        Commands::Equate(cmd) => {
+            use cli::EquateCommands;
+            match cmd {
+                EquateCommands::Set(args) => client.send_command(
+                    "equate_set",
+                    Some(json!({
+                        "name": args.name,
+                        "value": args.value,
+                        "address": args.address,
+                        "operand": args.operand,
+                    })),
+                ),
+                EquateCommands::Get(args) => {
+                    client.send_command("equate_get", Some(json!({"name": args.name})))
+                }
+                EquateCommands::List(opts) => {
+                    let (lim, filt) = bridge_list_params(
+                        opts.limit,
+                        opts.filter.clone(),
+                        opts.sort.as_deref(),
+                        opts.count,
+                        opts.offset,
+                        default_limit,
+                    );
+                    client.send_command("equate_list", Some(json!({"limit": lim, "filter": filt})))
+                }
+                EquateCommands::Delete(args) => {
+                    client.send_command("equate_delete", Some(json!({"name": args.name})))
+                }
+            }
+        }
+        Commands::Ref(cmd) => {
+            use cli::RefCommands;
+            match cmd {
+                RefCommands::Add(args) => client.send_command(
+                    "ref_add",
+                    Some(json!({
+                        "from": args.from,
+                        "to": args.to,
+                        "type": args.ref_type,
+                        "operand": args.operand,
+                    })),
+                ),
+                RefCommands::Delete(args) => client.send_command(
+                    "ref_delete",
+                    Some(json!({
+                        "from": args.from,
+                        "to": args.to,
+                        "operand": args.operand,
+                    })),
+                ),
+            }
+        }
+        Commands::EntryPoint(cmd) => {
+            use cli::EntryPointCommands;
+            match cmd {
+                EntryPointCommands::Add(args) => {
+                    client.send_command("entrypoint_add", Some(json!({"address": args.address})))
+                }
+                EntryPointCommands::Remove(args) => {
+                    client.send_command("entrypoint_remove", Some(json!({"address": args.address})))
+                }
+                EntryPointCommands::List(_) => client.send_command("entrypoint_list", None),
+            }
+        }
+        Commands::Clear(args) => client.send_command(
+            "clear_listing",
+            Some(json!({"address": args.address, "length": args.length})),
+        ),
+        Commands::DisassembleAt(args) => {
+            client.send_command("disassemble", Some(json!({"address": args.address})))
+        }
         _ => anyhow::bail!("Command not supported"),
     }
 }
@@ -1783,6 +1921,8 @@ fn unwrap_bridge_response(value: serde_json::Value) -> Vec<serde_json::Value> {
         "instructions",
         "sections",
         "references",
+        "equates",
+        "entry_points",
     ];
 
     // Metadata keys that accompany array keys (not data themselves)

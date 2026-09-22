@@ -57,6 +57,8 @@ ghidra function set-signature <target> --signature "int main(int argc, char** ar
 ghidra function set-return-type <target> --type int
 ghidra function set-calling-convention <target> --convention __stdcall
 ghidra function set-var-type <target> --var local_8 --type "char *"
+ghidra function set-var-name <target> --var local_8 --new-name counter
+ghidra function set-flag <target> --flag noreturn [--enabled false]
 ```
 
 - `set-signature` parses a full C-style signature.
@@ -65,6 +67,11 @@ ghidra function set-var-type <target> --var local_8 --type "char *"
   `__fastcall`).
 - `set-var-type` retypes a named local/parameter in the decompiler view
   (`--var` + `--type`).
+- `set-var-name` renames a named local/parameter, keeping its type (`--var` +
+  `--new-name`).
+- `set-flag` toggles a boolean function flag: `noreturn`, `inline`, or
+  `varargs`. `--enabled` defaults to `true`; pass `--enabled false` to clear it.
+  Marking a function `noreturn` improves decompilation across its callers.
 
 These edits persist to the program in the warm bridge and are reflected in
 subsequent decompilation. Type names are resolved by the bridge's

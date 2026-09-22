@@ -35,7 +35,7 @@ single-threaded: exactly one command is in flight at a time.
 
 ## Command handlers
 
-The bridge implements roughly **69** command handlers spanning program
+The bridge implements roughly **85** command handlers spanning program
 management, functions, decompilation/disassembly, strings, symbols, memory,
 cross-references, types, comments, search, graphs, diff, patching, scripting,
 and stats. Each maps a `command` name to Ghidra API calls and returns a compact

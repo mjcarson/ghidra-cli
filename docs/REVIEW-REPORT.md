@@ -10,9 +10,9 @@ The codebase is in **good overall health**. The bridge lifecycle (process-tree h
 
 The destructive `bridge status` (deleting discovery files of a live-but-busy JVM) was fixed in the review pass. A subsequent **pass-through purification pass** (see §0 below) then removed the heuristic analysis wrappers and closed several of the items this review had left open — including implementing `memory write` / `memory search`, replacing the `diff programs` stub with Ghidra's native engine, giving `diff functions` a real line-level diff, and fixing `patch nop` to emit architecture-correct NOPs. A follow-up **filter-DSL pass** then repaired the parser so `IN`, `EXISTS`/`EMPTY`/`NULL`, and `AND`/`OR` precedence all work (see §0.1). The remaining open items are lower-severity polish (numeric-vs-address comparison, the unused `--detach`/diff `--format` flags, the decompile-timeout ceiling) — see §6.
 
-A subsequent **interface-fidelity pass** (see §0.2) then audited the full three-hop command contract against the real Ghidra 12.1.3 source, auto-fixing 20+ behavior-preserving mismatches (null-body `create_function`, JSON-key drops in `decompile`/`patch`/`disasm`/`symbol get`, the x86-only pointer heuristic, the lowercase-NOP assembler failure, and the export `save()` lock bug) and recording the remaining product/semantics decisions in §6a. A final **high-item resolution pass** (see §0.3) then cleared the three High items it left open — `import --program` rename, the `ExportResult` decode contract, and the `type create` arg — so the remaining open items are all Medium/Low polish.
+A subsequent **interface-fidelity pass** (see §0.2) then audited the full three-hop command contract against the real Ghidra 12.1.3 source, auto-fixing 20+ behavior-preserving mismatches (null-body `create_function`, JSON-key drops in `decompile`/`patch`/`disasm`/`symbol get`, the x86-only pointer heuristic, the lowercase-NOP assembler failure, and the export `save()` lock bug) and recording the remaining product/semantics decisions in §6a. A final **high-item resolution pass** (see §0.3) then cleared the three High items it left open — `import --program` rename, the `ExportResult` decode contract, and the `type create` arg — so the remaining open items are all Medium/Low polish. A **pass-through expansion** (see §0.4) then added high-value wrappers the tool lacked (equates, function flags, variable rename, reference create/delete, listing clear/disassemble, entry points, repeatable comments), taking the bridge to ~85 handlers.
 
-> **Reading order:** §0 (Purification), §0.1 (Filter-DSL), §0.2 (Interface Fidelity), and §0.3 (High-Item Resolution) reflect the *current* state and supersede any item below them that they mark resolved. §1–§7 are the original review findings, preserved for traceability.
+> **Reading order:** §0 (Purification), §0.1 (Filter-DSL), §0.2 (Interface Fidelity), §0.3 (High-Item Resolution), and §0.4 (Pass-Through Expansion) reflect the *current* state and supersede any item below them that they mark resolved. §1–§7 are the original review findings, preserved for traceability.
 
 ### Headline counts
 
@@ -185,6 +185,30 @@ _Resolves the three High interface items from §0.2 before the PR. Verified: `ca
 - **`type create` (#1)** — the CLI arg `definition` is renamed to `name` (it was always used as a struct name, never a C body). Help text, the sync client, and the `Types::create` facade doc now state the empty-struct + `add-field` contract. Wire-compatible (the handler already read `name`).
 - **`import --program NAME` (#2)** — `handleImport` renames the saved `DomainFile` to the requested name after `save()`/`release()` (renaming before release fails with a file-in-use lock). Confirmed: a second import into an existing project with `--program renamed2` produces `renamed2` in `program list`, and `open_program(renamed2)` succeeds. On a brand-new project the one-shot importer still names by binary basename (the imported program is opened immediately, so a file rename would contend with that lock); this is documented as a limitation rather than an error. **Collision analysis:** concurrency is isolated per *project* (bridge keyed by `md5(project_path)` + Ghidra's exclusive project lock), so program naming has no bearing on multi-agent safety; making `--program` work gives agents a clean way to avoid same-basename collisions when importing multiple binaries into one project.
 - **`program export` / `ExportResult` (#3)** — `ExportResult.status` is now `Option<String>`, `path` carries `#[serde(alias = "output")]`, a `format` field is added, and the json/stdout export returns a `{status, format, data}` envelope (payload under `data`) so the typed `Programs::export` decodes every path without discarding content. Three decode tests added.
+
+---
+
+## 0.4 High-Value Pass-Through Expansion — 2026-09-22
+
+_A gap analysis against the real Ghidra API (FlatProgramAPI + program model at `/home/ubuntu/ghidra`) identified reverse-engineering capabilities the tool did not expose. This pass adds the high-value thin wrappers (bookmarks intentionally excluded). Verified: `cargo build` + `cargo fmt` clean, 58 lib + 5 CLI-parse unit tests pass, the Java bridge compiles against the installed Ghidra (`doctor`), and every new command was exercised end-to-end against a fixture binary. The bridge now implements ~85 handlers (was ~69)._
+
+New commands (bridge handler + CLI + dispatch + docs):
+
+- **Equates** — `equate set|get|list|delete` (`EquateTable`). Name a scalar operand value so it renders as a symbol.
+- **Function flags** — `function set-flag <t> --flag noreturn|inline|varargs [--enabled]` (`Function.setNoReturn/setInline/setVarArgs`). No-return in particular improves decompilation across callers.
+- **Variable rename** — `function set-var-name <t> --var V --new-name N` (`HighFunctionDBUtil.updateDBVariable`, keeping the existing type).
+- **References (write side)** — `ref add|delete FROM TO [--type ...] [--operand N]` (`ReferenceManager.addMemoryReference`/`delete`). Fixes missed computed calls/jumps; the read side stays `x-ref`.
+- **Listing edits** — `clear <addr> [--length N]` (undefine via `Listing.clearCodeUnits`) and `disassemble-at <addr>` (`DisassembleCommand`, following flow).
+- **Entry points** — `entry-point add|remove|list` (`SymbolTable` external entry-point API).
+- **Repeatable comments** — `comment set --comment-type repeatable` (`CodeUnit.REPEATABLE_COMMENT`); previously only EOL/PRE/POST/PLATE.
+
+Excluded by request: **bookmarks**.
+
+**C-export finding (no change needed).** `program export c`/`cpp` already dispatches to Ghidra's `ghidra.app.util.exporter.CppExporter` — the same whole-program decompiled-C exporter the GUI uses — via the generic exporter path (requires `--output`). Our `json` format is a separate lightweight ghidra-cli summary, not a Ghidra exporter. Documented the distinction in `docs/book/src/cli/import-analyze.md`; no code change.
+
+Tests: `tests/wrapper_commands_tests.rs` (Ghidra-gated: equate round-trip, entry-point list, set-flag, ref add/delete, repeatable comment) and CLI-parse unit tests in `src/cli.rs`.
+
+Deferred (documented in the gap analysis, not built this pass): bookmarks (excluded), memory-block create/permissions, namespaces/classes, incremental parameter/local editing, PCode/basic-block/CFG dumps, per-analyzer control, relocation table, register/program context, GDT archive import, and Function ID (FID) — the last is not a thin wrapper.
 
 ---
 

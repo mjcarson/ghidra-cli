@@ -30,7 +30,7 @@ to a Java server running inside Ghidra's JVM over a local TCP socket. There is
 ┌───────────────────────────┴────────────────────────────────────┐
 │  Java bridge  (src/ghidra/scripts/GhidraCliBridge.java)         │
 │   ServerSocket(0) on localhost, one connection at a time        │
-│   ~69 command handlers over the Ghidra Program API              │
+│   ~85 command handlers over the Ghidra Program API              │
 │   runs as a GhidraScript via analyzeHeadless -postScript        │
 └──────────────────────────────────────────────────────────────┘
 ```

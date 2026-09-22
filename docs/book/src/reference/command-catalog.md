@@ -1,7 +1,7 @@
 # Bridge Command Catalog
 
 This is the authoritative list of commands the Java bridge
-(`GhidraCliBridge.java`) implements — roughly **69** handlers. Each maps a wire
+(`GhidraCliBridge.java`) implements — roughly **85** handlers. Each maps a wire
 `command` name to Ghidra API calls. The CLI and the async facade are thin
 wrappers over these.
 
@@ -42,6 +42,8 @@ wrappers over these.
 | `function_set_return_type` | Set return type. |
 | `function_set_calling_convention` | Set calling convention. |
 | `set_var_type` | Retype a variable. |
+| `set_var_name` | Rename a variable (keeps its type). |
+| `function_set_flag` | Set a boolean function flag (`noreturn`/`inline`/`varargs`). |
 
 ## Strings, symbols, memory
 
@@ -67,10 +69,31 @@ wrappers over these.
 | `xrefs_to` | References to a target. |
 | `xrefs_from` | References from a target. |
 | `xrefs_list` | All references for a target. |
+| `ref_add` | Create a memory reference from one address to another. |
+| `ref_delete` | Delete matching reference(s) between two addresses. |
 | `graph_calls` | Whole-program call graph. |
 | `graph_callers` | Callers of a function. |
 | `graph_callees` | Callees of a function. |
 | `graph_export` | Export the graph. |
+
+## Listing edits & entry points
+
+| Bridge command | Purpose |
+|----------------|---------|
+| `clear_listing` | Undefine code units over an address/length range. |
+| `disassemble` | Disassemble at an address, following flow. |
+| `entrypoint_add` | Mark an address as a program entry point. |
+| `entrypoint_remove` | Remove an entry-point marking. |
+| `entrypoint_list` | List entry points. |
+
+## Equates
+
+| Bridge command | Purpose |
+|----------------|---------|
+| `equate_set` | Create/name a scalar value, optionally bound to an operand. |
+| `equate_get` | Get an equate by name. |
+| `equate_list` | List equates. |
+| `equate_delete` | Delete an equate by name. |
 
 ## Types & comments
 

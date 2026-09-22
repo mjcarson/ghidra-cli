@@ -11,17 +11,21 @@ parentheses).
 | Setup / health | `setup`, `init`, `doctor`, `version`, `config`, `set-default` | [Bridge & Project](./bridge-project.md) |
 | Import / analysis | `import`, `analyze` | [Import & Analysis](./import-analyze.md) |
 | Program (`prog`, `programs`) | `list`, `open`, `close`, `delete`, `info`, `export` | [Import & Analysis](./import-analyze.md) |
-| Function (`fn`, `func`) | `list`, `get`, `decompile`, `disasm`, `calls`, `xrefs`, `rename`, `create`, `delete`, `set-signature`, `set-return-type`, `set-calling-convention`, `set-var-type` | [Functions & Decompilation](./functions.md) |
+| Function (`fn`, `func`) | `list`, `get`, `decompile`, `disasm`, `calls`, `xrefs`, `rename`, `create`, `delete`, `set-signature`, `set-return-type`, `set-calling-convention`, `set-var-type`, `set-var-name`, `set-flag` | [Functions & Decompilation](./functions.md) |
 | Decompile / disasm shortcuts | `decompile` (`decomp`, `dec`), `disasm` (`dis`) | [Functions & Decompilation](./functions.md) |
 | Strings (`string`, `str`) | `list`, `refs` | [Strings, Symbols & Memory](./strings-symbols-memory.md) |
 | Symbol (`sym`) | `list`, `get`, `create`, `delete`, `rename`; top-level `rename` (`mv`) | [Strings, Symbols & Memory](./strings-symbols-memory.md) |
 | Memory (`mem`) | `map`, `read`, `write`, `search` | [Strings, Symbols & Memory](./strings-symbols-memory.md) |
 | XRef (`xref`, `xrefs`, `crossref`) | `to`, `from`, `list` | [Cross-References & Graphs](./xrefs-graphs.md) |
+| Ref (`reference`, `references`) | `add`, `delete` (write side of xrefs) | [Cross-References & Graphs](./xrefs-graphs.md) |
 | Graph (`callgraph`, `cg`) | `calls`, `callers`, `callees`, `export` | [Cross-References & Graphs](./xrefs-graphs.md) |
 | Type (`types`) | `list`, `get`, `create`, `apply`, `delete`, `rename`, `create-enum`, `typedef`, `add-field`, `del-field` | [Types & Comments](./types-comments.md) |
 | Comment (`comments`) | `list`, `get`, `set`, `delete` | [Types & Comments](./types-comments.md) |
+| Equate (`equates`) | `set`, `get`, `list`, `delete` | [Types & Comments](./types-comments.md) |
 | Find (`search`) | `string`, `bytes`, `function`, `calls` | [Search & Patch](./search-patch.md) |
 | Patch | `bytes`, `nop`, `export` | [Search & Patch](./search-patch.md) |
+| Listing edits | `clear`, `disassemble-at` (`disasm-at`) | [Search & Patch](./search-patch.md) |
+| Entry points (`entrypoint`, `entry`) | `add`, `remove`, `list` | [Search & Patch](./search-patch.md) |
 | Script (`scripts`) | `run`, `python`, `java`, `list` | [Scripts, Diff & Batch](./scripts-diff-batch.md) |
 | Diff | `programs`, `functions` | [Scripts, Diff & Batch](./scripts-diff-batch.md) |
 | Batch | `batch` | [Scripts, Diff & Batch](./scripts-diff-batch.md) |

@@ -47,3 +47,30 @@ language via Ghidra's assembler, so the encoding is correct for the target
 architecture (x86, ARM, AArch64, MIPS, …); if the assembler cannot produce a NOP
 for the processor, the command returns a clear error rather than writing invalid
 bytes. `patch export` serializes the current (patched) program to `--output`/`-o`.
+
+## Listing edits
+
+Re-shape the listing when analysis got something wrong:
+
+```bash
+ghidra clear <address> [--length N]     # undefine N address units (default 1)
+ghidra disassemble-at <address>         # disassemble here, following flow (alias: disasm-at)
+```
+
+`clear` undefines existing code units (instructions or data) over the range so
+the bytes can be re-typed or re-disassembled; `disassemble-at` then disassembles
+from the address following control flow. A common pair: `clear` a
+mis-disassembled region, then `disassemble-at` it. (These are distinct from the
+read-only `disasm <target>`, which lists existing instructions.)
+
+## Entry points
+
+The `entry-point` group (aliases `entrypoint`, `entry`):
+
+```bash
+ghidra entry-point add <address>        # mark an address as a program entry point
+ghidra entry-point remove <address>     # alias: rm
+ghidra entry-point list                 # alias: ls
+```
+
+`list` reports each entry point's address and, when one is a function, its name.

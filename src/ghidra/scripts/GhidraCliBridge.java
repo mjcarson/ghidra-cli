@@ -191,10 +191,91 @@ public class GhidraCliBridge extends GhidraScript {
                 return new HandleResult(errorResponse(result.get("error").getAsString()), false);
             }
 
+            // Persist the program after any successful mutating command so a
+            // crashed/killed bridge never loses more than the in-flight change
+            // (the save on clean shutdown remains as the backstop).
+            if (MUTATING_COMMANDS.contains(command)) {
+                autoSaveProgram(command);
+            }
+
             return new HandleResult(successResponse(result), false);
 
         } catch (Exception e) {
             return new HandleResult(errorResponse(e.getMessage()), false);
+        }
+    }
+
+    /**
+     * The commands that can modify the program database (or run arbitrary
+     * code that may, like scripts and batches). After any of these succeeds
+     * the current program is auto-saved so the change is durable immediately
+     * rather than only on a clean shutdown. Read-only commands are excluded
+     * so queries never pay a save. `analyze` saves inside its own handler but
+     * is listed anyway: the dispatch-level save is a no-op when the handler's
+     * save already cleared the change flag. `open_program` auto-saves before
+     * switching inside its own handler, so it is not listed here.
+     */
+    private static final Set<String> MUTATING_COMMANDS = new HashSet<>(Arrays.asList(
+        "rename_function", "create_function", "delete_function",
+        "import", "analyze",
+        "symbol_create", "symbol_delete", "symbol_rename",
+        "type_create", "type_apply", "type_delete", "type_rename",
+        "type_create_enum", "type_typedef", "type_add_field", "type_del_field",
+        "function_set_signature", "function_set_return_type",
+        "function_set_calling_convention", "function_set_flag",
+        "set_var_type", "set_var_name",
+        "equate_set", "equate_delete",
+        "clear_listing", "disassemble",
+        "ref_add", "ref_delete",
+        "entrypoint_add", "entrypoint_remove",
+        "comment_set", "comment_delete",
+        "patch_bytes", "patch_nop",
+        "write_memory",
+        "script_run", "script_java", "script_python",
+        "batch"
+    ));
+
+    /**
+     * Durably save the current program from inside the long-running bridge.
+     *
+     * GhidraScript wraps the whole script execution in one open transaction
+     * ({@code executeNormal: start(); run(); end(true);}), and this bridge
+     * serves requests forever inside {@code run()}, so that outer transaction
+     * never commits while the bridge lives. A plain {@code program.save()}
+     * here therefore persists only the pre-transaction state (silently losing
+     * everything the bridge did). The fix is the same end/save/start dance
+     * {@code GhidraScript.openProgram} uses: commit the outer transaction so
+     * the changes reach the database, save, then reopen a fresh outer
+     * transaction for the rest of the bridge's life.
+     */
+    private void saveProgramDurably(String reason) throws Exception {
+        // commit the script's outer transaction so the changes reach the DB
+        end(true);
+        try {
+            currentProgram.save(reason, new ConsoleTaskMonitor());
+        } finally {
+            // always reopen the outer transaction the script framework expects
+            start();
+        }
+    }
+
+    /**
+     * Best-effort save of the current program after a mutating command.
+     *
+     * Skips cleanly when no program is open or nothing actually changed (so a
+     * mutating command that ended up altering nothing costs no I/O). A failed
+     * save is logged and swallowed: durability then falls back to the save on
+     * clean shutdown, and the command that triggered it still succeeds.
+     */
+    private void autoSaveProgram(String command) {
+        // nothing to save without a program, and an unchanged one is a no-op
+        if (currentProgram == null || !currentProgram.isChanged()) {
+            return;
+        }
+        try {
+            saveProgramDurably("ghidra-cli auto-save after " + command);
+        } catch (Exception e) {
+            println("Auto-save after '" + command + "' failed: " + e.getMessage());
         }
     }
 
@@ -220,6 +301,7 @@ public class GhidraCliBridge extends GhidraScript {
             case "analyze":         return handleAnalyze(args);
             case "list_programs":   return handleListPrograms();
             case "open_program":    return handleOpenProgram(args);
+            case "program_save":    return handleProgramSave();
             case "program_close":   return handleProgramClose();
             case "program_delete":  return handleProgramDelete(args);
             case "program_export":  return handleProgramExport(args);
@@ -1438,13 +1520,15 @@ public class GhidraCliBridge extends GhidraScript {
             // Use GhidraScript's built-in analyzeAll which works across Ghidra versions
             analyzeAll(currentProgram);
 
-            // Save the analyzed program. The bridge opens the program in
-            // `-process` mode against a project created by a clean one-shot
-            // import, so the program is writable and this save is durable.
+            // Save the analyzed program durably (committing the script's outer
+            // transaction first -- see saveProgramDurably) so a killed bridge
+            // never loses the analysis.
             try {
-                currentProgram.save("Analysis complete", mon);
+                saveProgramDurably("Analysis complete");
             } catch (Exception saveErr) {
-                // Best effort - durable persistence also happens on clean shutdown.
+                // Best effort - durable persistence also happens on clean
+                // shutdown; log so a failing save is no longer invisible.
+                println("Post-analysis save failed: " + saveErr.getMessage());
             }
 
             FunctionManager fm = currentProgram.getFunctionManager();
@@ -1584,9 +1668,16 @@ public class GhidraCliBridge extends GhidraScript {
             // Release current program if one is open
             if (currentProgram != null) {
                 try {
-                    currentProgram.save("Auto-save before switch", mon);
+                    // commit the script's outer transaction so the old program's
+                    // changes reach the database, then save them durably (a plain
+                    // save during the open transaction would persist nothing)
+                    end(true);
+                    if (currentProgram.isChanged()) {
+                        currentProgram.save("Auto-save before switch", mon);
+                    }
                 } catch (Exception e) {
                     // Best effort save
+                    println("Auto-save before switch failed: " + e.getMessage());
                 }
                 try {
                     currentProgram.release(consumer);
@@ -1600,6 +1691,9 @@ public class GhidraCliBridge extends GhidraScript {
             if (domObj instanceof ghidra.program.model.listing.Program) {
                 currentProgram = (ghidra.program.model.listing.Program) domObj;
             }
+            // reopen the script's outer transaction on the newly current program
+            // (the same end/start dance GhidraScript.openProgram performs)
+            start();
 
             JsonObject result = new JsonObject();
             result.addProperty("status", "success");
@@ -1608,6 +1702,36 @@ public class GhidraCliBridge extends GhidraScript {
 
         } catch (Exception e) {
             return errorResult("Failed to open program: " + e.getMessage());
+        }
+    }
+
+    /**
+     * Explicitly save the current program to the project database.
+     *
+     * Reports whether a save actually happened: an unchanged program is left
+     * untouched (and reported as {@code saved: false}) so callers can save
+     * defensively without paying for redundant writes.
+     */
+    private JsonObject handleProgramSave() {
+        if (currentProgram == null) {
+            return errorResult("No program currently loaded");
+        }
+
+        try {
+            // only write when something actually changed since the last save
+            boolean changed = currentProgram.isChanged();
+            if (changed) {
+                // durable save (commits the script's outer transaction first)
+                saveProgramDurably("ghidra-cli explicit save");
+            }
+
+            JsonObject result = new JsonObject();
+            result.addProperty("status", "success");
+            result.addProperty("program", currentProgram.getName());
+            result.addProperty("saved", changed);
+            return result;
+        } catch (Exception e) {
+            return errorResult("Save failed: " + e.getMessage());
         }
     }
 
@@ -1734,9 +1858,10 @@ public class GhidraCliBridge extends GhidraScript {
             try {
                 TaskMonitor mon = new ConsoleTaskMonitor();
                 // flush any unsaved changes (e.g. the comments we just added) so the
-                // packed database reflects the current markup
+                // packed database reflects the current markup; the save must commit
+                // the script's outer transaction first or it persists nothing
                 if (currentProgram.isChanged()) {
-                    currentProgram.save("ghidra-cli export", mon);
+                    saveProgramDurably("ghidra-cli export");
                 }
                 // pack the saved database into a portable .gzf file
                 currentProgram.getDomainFile().packFile(new File(outputPath), mon);

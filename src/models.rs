@@ -543,6 +543,24 @@ pub struct ExportResult {
     pub data: Option<serde_json::Value>,
 }
 
+/// The result of saving the current program to the project database.
+///
+/// Returned by `program_save`. The bridge skips the write when nothing has
+/// changed since the last save, reporting that via `saved` so callers can
+/// save defensively without paying for redundant I/O.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct SaveResult {
+    /// The bridge status string (`success`).
+    #[serde(default)]
+    pub status: Option<String>,
+    /// The saved program's name.
+    #[serde(default)]
+    pub program: Option<String>,
+    /// Whether a write actually happened (`false` when nothing had changed).
+    #[serde(default)]
+    pub saved: bool,
+}
+
 /// A generic result for mutation commands (rename/create/delete/set/apply).
 ///
 /// The bridge echoes a small, command-specific object; every field here is

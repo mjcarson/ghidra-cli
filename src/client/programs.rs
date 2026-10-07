@@ -1,9 +1,10 @@
 //! Program / project-file operations for the [`crate::Ghidra`] facade
 //! (`ghidra.program`).
 //!
-//! [`Programs`] lists the programs in the project, opens/closes/deletes them,
-//! reports metadata for the current program, and exports it. `list`/`info`
-//! return typed [`crate::models::ProgramInfo`]; `export` returns an
+//! [`Programs`] lists the programs in the project, opens/saves/closes/deletes
+//! them, reports metadata for the current program, and exports it.
+//! `list`/`info` return typed [`crate::models::ProgramInfo`]; `save` returns a
+//! [`crate::models::SaveResult`]; `export` returns an
 //! [`crate::models::ExportResult`]; other mutations return
 //! [`crate::models::MutationResult`].
 
@@ -14,7 +15,7 @@ use serde_json::json;
 use tracing::instrument;
 
 use super::{extract_list, extract_obj, GhidraInner};
-use crate::models::{ExportResult, MutationResult, ProgramInfo};
+use crate::models::{ExportResult, MutationResult, ProgramInfo, SaveResult};
 
 /// Program / project-file operations, reached via `ghidra.program`.
 #[derive(Clone)]
@@ -53,6 +54,19 @@ impl Programs {
             .inner
             .send("open_program", Some(json!({"program": name})))
             .await?;
+        extract_obj(value)
+    }
+
+    /// Save the current program to the project database.
+    ///
+    /// The bridge auto-saves after every mutating command, so this is only
+    /// needed for an explicit durability point (e.g. before an operation that
+    /// might crash the process). An unchanged program is not rewritten; the
+    /// returned [`SaveResult::saved`] reports whether a write happened.
+    #[instrument(name = "Programs::save", skip_all, err(Debug))]
+    pub async fn save(&self) -> Result<SaveResult> {
+        // ask the bridge to persist whatever program is currently open
+        let value = self.inner.send("program_save", None).await?;
         extract_obj(value)
     }
 

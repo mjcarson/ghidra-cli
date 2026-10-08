@@ -219,7 +219,7 @@ impl Config {
 
 /// Whether any normal component of `path` begins with '.' (a hidden directory).
 /// Ghidra 12.1+ rejects such components in a project location path.
-fn has_hidden_component(path: &Path) -> bool {
+pub fn has_hidden_component(path: &Path) -> bool {
     path.components()
         .any(|c| matches!(c, Component::Normal(s) if s.to_string_lossy().starts_with('.')))
 }

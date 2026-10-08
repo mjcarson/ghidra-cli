@@ -287,6 +287,87 @@ fn apply_java_home(cmd: &mut Command, ghidra_install_dir: &Path) {
     }
 }
 
+/// Classifies one-shot import output lines and keeps a bounded tail
+///
+/// `analyzeHeadless` prints its abort reasons to stdout (e.g. Ghidra 12.1+'s
+/// "Path element starting with '.' is not permitted"), not just stderr, so both
+/// streams feed one of these and the results are merged after the run. The tail
+/// preserves the last few lines of output so a failure is never detail-free.
+#[derive(Default)]
+struct ImportScan {
+    /// Whether a success marker was seen on this stream
+    saw_success: bool,
+    /// The last line that looked like an error, if any
+    last_error: String,
+    /// A bounded rolling tail of the most recent lines
+    tail: std::collections::VecDeque<String>,
+}
+
+/// The number of trailing output lines kept for failure diagnostics.
+const IMPORT_TAIL_LINES: usize = 15;
+
+impl ImportScan {
+    /// Classify a single line of import output
+    ///
+    /// # Arguments
+    ///
+    /// * `line` - The output line to classify
+    fn observe(&mut self, line: &str) {
+        // success markers mean the import committed its program
+        if line.contains("Import succeeded") || line.contains("REPORT: Save succeeded") {
+            self.saw_success = true;
+        }
+        // remember the most recent error-looking line for the failure message
+        if line.contains("ERROR") || line.contains("Exception") || line.contains("Abort") {
+            self.last_error = line.to_string();
+        }
+        // keep a bounded tail of everything for diagnostics
+        if self.tail.len() == IMPORT_TAIL_LINES {
+            self.tail.pop_front();
+        }
+        self.tail.push_back(line.to_string());
+    }
+
+    /// Merge another stream's scan into this one
+    ///
+    /// The other scan's error takes precedence when set (stderr is merged into
+    /// stdout, and a stderr error is the more authoritative signal).
+    ///
+    /// # Arguments
+    ///
+    /// * `other` - The scan from the other output stream
+    fn merge(mut self, other: ImportScan) -> ImportScan {
+        // either stream reporting success means the import succeeded
+        self.saw_success |= other.saw_success;
+        // prefer the other (stderr) stream's error when it saw one
+        if !other.last_error.is_empty() {
+            self.last_error = other.last_error;
+        }
+        // append the other stream's tail so both streams' context survives
+        self.tail.extend(other.tail);
+        self
+    }
+
+    /// Render the failure detail suffix for an error message
+    ///
+    /// Empty when nothing useful was captured, otherwise the last error line
+    /// followed by the retained output tail.
+    fn detail(&self) -> String {
+        // start from the last error line when one was seen
+        let mut detail = String::new();
+        if !self.last_error.is_empty() {
+            detail.push_str(": ");
+            detail.push_str(&self.last_error);
+        }
+        // append the output tail so the full context is visible
+        if !self.tail.is_empty() {
+            detail.push_str("\n--- last output ---\n");
+            detail.push_str(&self.tail.iter().cloned().collect::<Vec<_>>().join("\n"));
+        }
+        detail
+    }
+}
+
 /// Import a binary into the project using a clean, short-lived `analyzeHeadless
 /// -import` run (no long-lived preScript), then return the imported program's
 /// name.
@@ -358,55 +439,43 @@ pub fn import_oneshot(
     let stdout = child.stdout.take().expect("stdout should be piped");
     let stdout_handle = std::thread::spawn(move || {
         let reader = BufReader::new(stdout);
-        let mut saw_success = false;
+        let mut scan = ImportScan::default();
         for line in reader.lines().map_while(Result::ok) {
             info!("[Ghidra import stdout] {}", line);
-            if line.contains("Import succeeded") || line.contains("REPORT: Save succeeded") {
-                saw_success = true;
-            }
+            scan.observe(&line);
         }
-        saw_success
+        scan
     });
     let stderr = child.stderr.take().expect("stderr should be piped");
     let stderr_handle = std::thread::spawn(move || {
         let reader = BufReader::new(stderr);
-        let mut last_error = String::new();
+        let mut scan = ImportScan::default();
         for line in reader.lines().map_while(Result::ok) {
             info!("[Ghidra import stderr] {}", line);
-            if line.contains("ERROR") || line.contains("Exception") || line.contains("Abort") {
-                last_error = line.clone();
-            }
+            scan.observe(&line);
         }
-        last_error
+        scan
     });
 
     let status = child
         .wait()
         .context("Failed to wait for Ghidra headless import")?;
 
-    let saw_success = stdout_handle.join().unwrap_or(false);
-    let last_error = stderr_handle.join().unwrap_or_default();
+    // merge the two streams, preferring stderr's error line when both saw one
+    let scan = stdout_handle
+        .join()
+        .unwrap_or_default()
+        .merge(stderr_handle.join().unwrap_or_default());
 
     if !status.success() {
         anyhow::bail!(
             "Ghidra import failed (exit {:?}){}",
             status.code(),
-            if last_error.is_empty() {
-                String::new()
-            } else {
-                format!(": {}", last_error)
-            }
+            scan.detail()
         );
     }
-    if !saw_success {
-        anyhow::bail!(
-            "Ghidra import did not report success{}",
-            if last_error.is_empty() {
-                String::new()
-            } else {
-                format!(": {}", last_error)
-            }
-        );
+    if !scan.saw_success {
+        anyhow::bail!("Ghidra import did not report success{}", scan.detail());
     }
 
     info!("One-shot import complete: {}", program_name);
@@ -986,6 +1055,52 @@ pub fn find_headless_script(ghidra_install_dir: &Path) -> Result<PathBuf> {
 mod tests {
     use super::*;
     use std::cell::Cell;
+
+    #[test]
+    fn import_scan_captures_stdout_abort() {
+        // Ghidra 12.1+ prints this abort to stdout, not stderr
+        let mut scan = ImportScan::default();
+        scan.observe("INFO  HEADLESS: execution starts");
+        scan.observe(
+            "ERROR Abort due to Headless analyzer error: Path element starting with '.' is not permitted",
+        );
+        assert!(!scan.saw_success);
+        assert!(scan.last_error.contains("not permitted"));
+        // the detail suffix carries both the error line and the tail
+        let detail = scan.detail();
+        assert!(detail.contains("not permitted"));
+        assert!(detail.contains("--- last output ---"));
+    }
+
+    #[test]
+    fn import_scan_sees_success_markers() {
+        let mut scan = ImportScan::default();
+        scan.observe("INFO  REPORT: Save succeeded for: /0fl");
+        assert!(scan.saw_success);
+        let mut scan = ImportScan::default();
+        scan.observe("INFO  REPORT: Import succeeded");
+        assert!(scan.saw_success);
+    }
+
+    #[test]
+    fn import_scan_tail_is_bounded() {
+        let mut scan = ImportScan::default();
+        for i in 0..100 {
+            scan.observe(&format!("line {i}"));
+        }
+        assert_eq!(scan.tail.len(), IMPORT_TAIL_LINES);
+        assert_eq!(scan.tail.front().map(String::as_str), Some("line 85"));
+    }
+
+    #[test]
+    fn import_scan_merge_prefers_stderr_error() {
+        let mut stdout = ImportScan::default();
+        stdout.observe("ERROR something on stdout");
+        let mut stderr = ImportScan::default();
+        stderr.observe("Exception in thread main");
+        let merged = stdout.merge(stderr);
+        assert_eq!(merged.last_error, "Exception in thread main");
+    }
 
     #[test]
     fn ready_when_socket_binds_while_alive() {

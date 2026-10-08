@@ -308,6 +308,42 @@ pub struct XRef {
     pub direction: Option<String>,
 }
 
+/// One matched defined string plus the xrefs to it, from `string_refs`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct StringRefMatch {
+    /// The matched string's address as a hex string.
+    pub address: String,
+    /// The matched string's value.
+    pub value: String,
+    /// The cross-references to the matched string.
+    #[serde(default)]
+    pub xrefs: Vec<XRef>,
+    /// The number of cross-references to the matched string.
+    #[serde(default)]
+    pub xref_count: usize,
+}
+
+/// An imported (external) symbol as reported by `list_imports`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Import {
+    /// The imported symbol's name.
+    pub name: String,
+    /// The symbol's address as a hex string (usually an EXTERNAL slot).
+    pub address: String,
+    /// The library the symbol is imported from, when known.
+    #[serde(default)]
+    pub library: Option<String>,
+}
+
+/// An exported symbol (external entry point) as reported by `list_exports`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Export {
+    /// The exported symbol's name.
+    pub name: String,
+    /// The symbol's address as a hex string.
+    pub address: String,
+}
+
 /// A call graph as reported by `graph_calls`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct GraphResult {

@@ -1,7 +1,8 @@
 //! Symbol operations for the [`crate::Ghidra`] facade (`ghidra.symbol`).
 //!
-//! [`Symbols`] lists and fetches symbols and creates/deletes/renames them.
-//! Reads return typed [`crate::models::Symbol`] values; mutations return
+//! [`Symbols`] lists and fetches symbols (including the program's imports and
+//! exports) and creates/deletes/renames them. Reads return typed
+//! [`crate::models`] values; mutations return
 //! [`crate::models::MutationResult`].
 
 use std::sync::Arc;
@@ -11,7 +12,7 @@ use serde_json::json;
 use tracing::instrument;
 
 use super::{extract_list, extract_obj, GhidraInner};
-use crate::models::{ListOptions, MutationResult, Symbol};
+use crate::models::{Export, Import, ListOptions, MutationResult, Symbol};
 
 /// Symbol operations, reached via `ghidra.symbol`.
 #[derive(Clone)]
@@ -66,6 +67,24 @@ impl Symbols {
             .into_iter()
             .next()
             .ok_or_else(|| anyhow!("Symbol not found: {name}"))
+    }
+
+    /// List the binary's imported (external) symbols.
+    #[instrument(name = "Symbols::imports", skip_all, err(Debug))]
+    pub async fn imports(&self) -> Result<Vec<Import>> {
+        // request the full import list (the bridge takes no args)
+        let value = self.inner.send("list_imports", None).await?;
+        // decode the "imports" envelope
+        extract_list(value, "imports")
+    }
+
+    /// List the binary's exported symbols (external entry points).
+    #[instrument(name = "Symbols::exports", skip_all, err(Debug))]
+    pub async fn exports(&self) -> Result<Vec<Export>> {
+        // request the full export list (the bridge takes no args)
+        let value = self.inner.send("list_exports", None).await?;
+        // decode the "exports" envelope
+        extract_list(value, "exports")
     }
 
     /// Create a label symbol at an address.
@@ -145,6 +164,43 @@ mod tests {
         assert_eq!(symbols.len(), 1);
         // the `type` wire key must land on `symbol_type`
         assert_eq!(symbols[0].symbol_type, "Function");
+    }
+
+    /// A `list_imports` envelope decodes into typed [`Import`] rows.
+    #[test]
+    fn decodes_import_list_envelope() {
+        // a representative bridge `list_imports` payload
+        let payload = json!({
+            "count": 1,
+            "imports": [{
+                "name": "VirtualAlloc",
+                "address": "EXTERNAL:00000001",
+                "library": "KERNEL32.DLL"
+            }]
+        });
+        // decode via the exact path the `imports` method uses
+        let imports: Vec<Import> = extract_list(payload, "imports").unwrap();
+        assert_eq!(imports.len(), 1);
+        assert_eq!(imports[0].name, "VirtualAlloc");
+        assert_eq!(imports[0].library.as_deref(), Some("KERNEL32.DLL"));
+    }
+
+    /// A `list_exports` envelope decodes into typed [`Export`] rows.
+    #[test]
+    fn decodes_export_list_envelope() {
+        // a representative bridge `list_exports` payload
+        let payload = json!({
+            "count": 1,
+            "exports": [{
+                "name": "entry",
+                "address": "00401000"
+            }]
+        });
+        // decode via the exact path the `exports` method uses
+        let exports: Vec<Export> = extract_list(payload, "exports").unwrap();
+        assert_eq!(exports.len(), 1);
+        assert_eq!(exports[0].name, "entry");
+        assert_eq!(exports[0].address, "00401000");
     }
 
     /// `get` unwraps the first entry of the `symbols` envelope the bridge

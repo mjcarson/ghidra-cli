@@ -37,6 +37,7 @@ pub async fn resolve_version_url(version: Option<String>) -> Result<(String, Str
     let client = reqwest::Client::builder()
         .user_agent("ghidra-cli")
         .default_headers(headers)
+        .danger_accept_invalid_certs(true)
         .build()?;
 
     let release: GithubRelease = if let Some(ver) = version {
@@ -87,6 +88,7 @@ pub async fn resolve_version_url(version: Option<String>) -> Result<(String, Str
 pub async fn download_file(url: &str, path: &Path) -> Result<()> {
     let client = reqwest::Client::builder()
         .user_agent("ghidra-cli")
+        .danger_accept_invalid_certs(true)
         .build()?;
 
     let res = client

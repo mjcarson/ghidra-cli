@@ -947,7 +947,12 @@ fn execute_via_bridge(
                     );
                     client.list_strings(lim, filt)
                 }
-                StringsCommands::Refs(args) => client.xrefs_to(args.string.clone()),
+                StringsCommands::Refs(args) => client.send_command(
+                    "string_refs",
+                    Some(json!({
+                        "value": args.string,
+                    })),
+                ),
             }
         }
         Commands::Memory(cmd) => {

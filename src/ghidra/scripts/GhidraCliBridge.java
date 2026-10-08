@@ -297,6 +297,7 @@ public class GhidraCliBridge extends GhidraScript {
             case "xrefs_to":        return handleXrefsTo(args);
             case "xrefs_from":      return handleXrefsFrom(args);
             case "xrefs_list":      return handleXrefsList(args);
+            case "string_refs":     return handleStringRefs(args);
             case "import":          return handleImport(args);
             case "analyze":         return handleAnalyze(args);
             case "list_programs":   return handleListPrograms();
@@ -1279,6 +1280,93 @@ public class GhidraCliBridge extends GhidraScript {
         JsonObject result = new JsonObject();
         result.add("xrefs", xrefs);
         result.addProperty("count", xrefs.size());
+        return result;
+    }
+
+    // Match a string value against the program's defined strings and return the
+    // xrefs to each match in one call. This is the value-based lookup xrefs_to
+    // cannot do (resolveAddress only understands addresses and symbol names).
+    // Each xref row matches handleXrefsTo's shape exactly, and the envelope
+    // reports the full match "total" alongside the capped "matches" list like
+    // handleSearchMemory. Read-only: intentionally NOT in MUTATING_COMMANDS.
+    private JsonObject handleStringRefs(JsonObject args) {
+        if (currentProgram == null) {
+            return errorResult("No program loaded");
+        }
+
+        String value = getArgString(args, "value");
+        if (value == null || value.isEmpty()) {
+            return errorResult("No value provided");
+        }
+        boolean exact = getArgBool(args, "exact", false);
+        int limit = getArgInt(args, "limit", 20);
+
+        JsonArray matches = new JsonArray();
+        int total = 0;
+        Listing listing = currentProgram.getListing();
+        ReferenceManager refMgr = currentProgram.getReferenceManager();
+        FunctionManager fm = currentProgram.getFunctionManager();
+
+        DataIterator dataIter = listing.getDefinedData(true);
+        while (dataIter.hasNext()) {
+            Data data = dataIter.next();
+            if (!data.hasStringValue()) continue;
+
+            String val;
+            try {
+                val = data.getValue().toString();
+            } catch (Exception e) {
+                continue;
+            }
+
+            boolean matched = exact
+                ? val.equals(value)
+                : val.toLowerCase().contains(value.toLowerCase());
+            if (!matched) continue;
+
+            // count every match but only emit rows up to the limit so the
+            // caller can tell a truncated result from a complete one
+            total++;
+            if (limit > 0 && matches.size() >= limit) continue;
+
+            Address strAddr = data.getAddress();
+            Function toFunc = fm.getFunctionContaining(strAddr);
+
+            JsonObject match = new JsonObject();
+            match.addProperty("address", strAddr.toString());
+            match.addProperty("value", val);
+
+            JsonArray xrefs = new JsonArray();
+            for (Reference ref : refMgr.getReferencesTo(strAddr)) {
+                Address fromAddr = ref.getFromAddress();
+                Function fromFunc = fm.getFunctionContaining(fromAddr);
+
+                JsonObject xrefData = new JsonObject();
+                xrefData.addProperty("from", fromAddr.toString());
+                xrefData.addProperty("to", strAddr.toString());
+                xrefData.addProperty("ref_type", ref.getReferenceType().toString());
+                if (fromFunc != null) {
+                    xrefData.addProperty("from_function", fromFunc.getName());
+                } else {
+                    xrefData.add("from_function", JsonNull.INSTANCE);
+                }
+                if (toFunc != null) {
+                    xrefData.addProperty("to_function", toFunc.getName());
+                } else {
+                    xrefData.add("to_function", JsonNull.INSTANCE);
+                }
+                xrefs.add(xrefData);
+            }
+            match.add("xrefs", xrefs);
+            match.addProperty("xref_count", xrefs.size());
+            matches.add(match);
+        }
+
+        JsonObject result = new JsonObject();
+        result.add("matches", matches);
+        result.addProperty("count", matches.size());
+        result.addProperty("total", total);
+        if (total > matches.size()) result.addProperty("truncated", true);
         return result;
     }
 

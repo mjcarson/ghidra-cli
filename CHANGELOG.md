@@ -7,6 +7,28 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- New bridge command `string_refs` — matches a string value against the
+  program's defined strings (case-insensitive substring, or exact with
+  `exact: true`) and returns each match with the cross-references to it in one
+  call, with a `limit`-capped `matches` list plus `total`/`truncated` so callers
+  can tell a partial result from a complete one. Previously "who uses this
+  string?" required knowing the string's address first.
+- Async client: `Symbols::imports()` / `Symbols::exports()` expose the existing
+  `list_imports` / `list_exports` bridge commands (previously sync-client only),
+  returning the new typed `Import` / `Export` models.
+- New models: `StringRefMatch`, `Import`, `Export`.
+
+### Changed
+
+- **Breaking:** `Strings::refs` is now backed by the new `string_refs` command.
+  Its signature changed from `refs(value) -> Vec<XRef>` to
+  `refs(value, exact, limit) -> Vec<StringRefMatch>`; the old behavior forwarded
+  the value to `xrefs_to`, which could never resolve a string by its text.
+- `ghidra strings refs <string>` now uses `string_refs`, so it matches strings
+  by value instead of only resolving symbol names/addresses.
+
 ## [0.2.0] - 2026-06-18
 
 ### Added

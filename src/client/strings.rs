@@ -1,8 +1,8 @@
 //! String operations for the [`crate::Ghidra`] facade (`ghidra.string`).
 //!
-//! [`Strings`] lists the defined strings in the current program and resolves the
-//! cross-references to a given string. Both return typed [`crate::models`]
-//! values.
+//! [`Strings`] lists the defined strings in the current program and finds the
+//! defined strings matching a value along with the cross-references to each
+//! match. Both return typed [`crate::models`] values.
 
 use std::sync::Arc;
 
@@ -11,7 +11,7 @@ use serde_json::json;
 use tracing::instrument;
 
 use super::{extract_list, GhidraInner};
-use crate::models::{ListOptions, StringData, XRef};
+use crate::models::{ListOptions, StringData, StringRefMatch};
 
 /// String operations, reached via `ghidra.string`.
 #[derive(Clone)]
@@ -49,19 +49,31 @@ impl Strings {
         extract_list(value, "strings")
     }
 
-    /// Get cross-references to a string (by its value or address).
+    /// Get the defined strings matching a value, with the xrefs to each match.
     ///
     /// # Arguments
     ///
-    /// * `value` - The string value or its address
+    /// * `value` - The string value to match against the defined strings
+    /// * `exact` - Match the whole string value exactly instead of a
+    ///   case-insensitive substring
+    /// * `limit` - The max matched strings to return (`None` = bridge default)
     #[instrument(name = "Strings::refs", skip_all, err(Debug))]
-    pub async fn refs(&self, value: &str) -> Result<Vec<XRef>> {
-        // reuse xrefs_to against the string target
+    pub async fn refs(
+        &self,
+        value: &str,
+        exact: bool,
+        limit: Option<usize>,
+    ) -> Result<Vec<StringRefMatch>> {
+        // match the value against the defined strings and pull each match's xrefs
         let data = self
             .inner
-            .send("xrefs_to", Some(json!({"address": value})))
+            .send(
+                "string_refs",
+                Some(json!({"value": value, "exact": exact, "limit": limit})),
+            )
             .await?;
-        extract_list(data, "xrefs")
+        // decode the "matches" envelope
+        extract_list(data, "matches")
     }
 }
 
@@ -87,6 +99,39 @@ mod tests {
         assert_eq!(strings.len(), 1);
         assert_eq!(strings[0].value, "hello");
         assert_eq!(strings[0].length, 5);
+    }
+
+    /// A `string_refs` envelope decodes into typed [`StringRefMatch`] rows.
+    #[test]
+    fn decodes_string_refs_envelope() {
+        // a representative bridge `string_refs` payload
+        let payload = json!({
+            "count": 1,
+            "total": 3,
+            "truncated": true,
+            "matches": [{
+                "address": "00402000",
+                "value": "https://evil.example",
+                "xrefs": [{
+                    "from": "00401a2c",
+                    "to": "00402000",
+                    "ref_type": "DATA",
+                    "from_function": "decrypt_config",
+                    "to_function": null
+                }],
+                "xref_count": 1
+            }]
+        });
+        // decode via the exact path the `refs` method uses
+        let matches: Vec<StringRefMatch> = extract_list(payload, "matches").unwrap();
+        assert_eq!(matches.len(), 1);
+        assert_eq!(matches[0].value, "https://evil.example");
+        assert_eq!(matches[0].xref_count, 1);
+        assert_eq!(matches[0].xrefs[0].from, "00401a2c");
+        assert_eq!(
+            matches[0].xrefs[0].from_function.as_deref(),
+            Some("decrypt_config")
+        );
     }
 
     /// The handle constructs and clones cheaply.

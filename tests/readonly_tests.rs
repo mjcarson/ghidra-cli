@@ -302,6 +302,62 @@ fn test_strings_list_schema_validation() {
     }
 }
 
+#[test]
+#[serial]
+fn test_string_refs() {
+    require_ghidra!();
+    let harness = harness();
+
+    // "Ghidra CLI" only appears in the fixture's greeting string, so a value
+    // match proves the defined-string scan works end to end. On arches where
+    // Ghidra does not define the fixture's string literals (macOS arm64) the
+    // match list is legitimately empty, so only the envelope is asserted hard.
+    let result = ghidra(harness)
+        .arg("strings")
+        .arg("refs")
+        .arg("Ghidra CLI")
+        .with_project(TEST_PROJECT, TEST_PROGRAM)
+        .json_format()
+        .run();
+
+    result.assert_success();
+
+    // tolerate the one-element array wrapper the CLI emits on the non-TTY path
+    let value: serde_json::Value = serde_json::from_str(&result.stdout)
+        .unwrap_or_else(|e| panic!("invalid string_refs JSON: {e}\n{}", result.stdout));
+    let obj = match value {
+        serde_json::Value::Array(mut arr) => arr
+            .drain(..)
+            .next()
+            .unwrap_or_else(|| panic!("empty string_refs array: {}", result.stdout)),
+        other => other,
+    };
+
+    // the envelope must always carry the matches list and both counts
+    let matches = obj["matches"]
+        .as_array()
+        .unwrap_or_else(|| panic!("string_refs payload missing matches: {obj}"));
+    assert!(obj["count"].is_u64(), "string_refs must report a count");
+    assert!(obj["total"].is_u64(), "string_refs must report a total");
+
+    // when the greeting resolves as a defined string, its value and xrefs must
+    // round-trip through the match rows
+    if let Some(hit) = matches.first() {
+        let shape = hit["address"].is_string() && hit["value"].is_string();
+        assert!(
+            shape,
+            "string_refs matches must carry address + value: {hit}"
+        );
+        assert!(
+            hit["value"].as_str().unwrap().contains("Ghidra CLI"),
+            "matched string should contain the searched value: {hit}"
+        );
+        assert!(hit["xrefs"].is_array(), "matches must carry an xrefs list");
+    } else {
+        eprintln!("string_refs found no defined-string match on this arch");
+    }
+}
+
 // ============================================================================
 // Memory Map Tests
 // ============================================================================

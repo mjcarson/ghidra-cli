@@ -39,14 +39,36 @@ import ghidra.program.model.address.AddressSetView;
 import ghidra.program.model.address.AddressIterator;
 import ghidra.util.task.ConsoleTaskMonitor;
 import ghidra.util.task.TaskMonitor;
+import ghidra.pcode.emu.EmulatorUtilities;
+import ghidra.pcode.emu.PcodeEmulationCallbacks;
+import ghidra.pcode.emu.PcodeEmulator;
+import ghidra.pcode.emu.PcodeThread;
+import ghidra.pcode.exec.AccessPcodeExecutionException;
+import ghidra.pcode.exec.DecodePcodeExecutionException;
+import ghidra.pcode.exec.PcodeExecutionException;
+import ghidra.pcode.exec.PcodeExecutorState;
+import ghidra.pcode.exec.PcodeExecutorStatePiece;
+import ghidra.pcode.exec.PcodeUseropLibrary;
+import ghidra.pcode.exec.SleighLinkException;
+import ghidra.pcode.utils.Utils;
+import ghidra.program.model.address.AddressRange;
+import ghidra.program.model.address.AddressSet;
+import ghidra.program.model.address.AddressSpace;
+import ghidra.util.DifferenceAddressSetView;
+import ghidra.program.model.lang.Language;
+import ghidra.program.model.lang.Register;
 
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.Comparator;
+import java.util.HashMap;
 import java.util.HashSet;
+import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.Map;
 import java.util.Set;
+import java.util.TreeMap;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
@@ -383,6 +405,8 @@ public class GhidraCliBridge extends GhidraScript {
             case "read_memory":     return handleReadMemory(args);
             case "write_memory":    return handleWriteMemory(args);
             case "search_memory":   return handleSearchMemory(args);
+            // Emulation (read-only; deliberately NOT in MUTATING_COMMANDS)
+            case "emulate":         return handleEmulate(args);
             default:                return null;
         }
     }
@@ -4851,6 +4875,691 @@ public class GhidraCliBridge extends GhidraScript {
             return result;
         } catch (Exception e) {
             return errorResult("Failed to search memory: " + e.getMessage());
+        }
+    }
+
+    // --- Emulation (p-code) ---
+
+    /**
+     * Emulate a function (or raw entry address) in Ghidra's p-code emulator
+     * and report the strings the emulated code wrote.
+     *
+     * Read-only by design: the emulator keeps its own byte state so the
+     * program database is never touched (the command is deliberately NOT in
+     * MUTATING_COMMANDS), and the userop library is explicitly empty so any
+     * CALLOTHER (syscall, cpuid, AES-NI, ...) faults the run with
+     * unimplemented_op instead of being simulated (fail-closed).
+     */
+    private JsonObject handleEmulate(JsonObject args) {
+        if (currentProgram == null) return errorResult("No program loaded");
+
+        // resolve the entry through the canonical parser (symbol, 0xaddr, FUN_<hex>)
+        String entryStr = getArgString(args, "entry");
+        if (entryStr == null || entryStr.isEmpty()) return errorResult("entry required");
+        Address entry = resolveAddress(entryStr);
+        if (entry == null) return errorResult("Could not resolve entry: " + entryStr);
+
+        try {
+            // the driver owns every budget and safety control for the run
+            EmulationDriver driver = new EmulationDriver(currentProgram, entry, args);
+            return driver.run();
+        } catch (IllegalArgumentException e) {
+            // request-shape problems (bad register name, oversized buffer, ...)
+            return errorResult(e.getMessage());
+        } catch (Exception e) {
+            return errorResult("Emulation failed: " + e.getMessage());
+        }
+    }
+
+    /**
+     * One budgeted p-code emulation run over a program.
+     *
+     * Static (no GhidraScript state): everything comes in via the constructor.
+     * Safety controls, all enforced here in the driver:
+     * instruction fuel, per-address revisit cap, wall-clock deadline, a
+     * total-written-bytes ceiling, bounded/sanitized string extraction, and an
+     * explicitly empty userop library (unimplemented ops fault the run).
+     */
+    private static class EmulationDriver {
+        // budget defaults and hard caps (requests clamp to these)
+        private static final long FUEL_DEFAULT = 20_000L;
+        private static final long FUEL_MAX = 200_000L;
+        private static final long TIMEOUT_SECS_DEFAULT = 10L;
+        private static final long TIMEOUT_SECS_MAX = 60L;
+        private static final int REVISIT_CAP = 300;
+        private static final long REVISIT_CAP_MAX = 20_000L;
+        private static final int MAX_ARGS = 32;
+        private static final long WRITE_BYTES_MAX = 5L * 1024 * 1024;
+        private static final int MAX_STRINGS = 64;
+        private static final int MIN_STRING_LEN = 4;
+        private static final int MAX_STRING_LEN = 2048;
+        private static final long IMAGE_BYTES_MAX = 100L * 1024 * 1024;
+        private static final int STACK_SIZE = 0x10000;
+        private static final int MAX_BUFFERS = 8;
+        private static final long BUFFER_BYTES_MAX = 5L * 1024 * 1024;
+        private static final int MAX_WRITE_RANGES = 4096;
+        private static final int MAX_REPORTED_WRITES = 256;
+        private static final long MAX_SCAN_BYTES = 1L * 1024 * 1024;
+
+        /** The program whose image is emulated (never written). */
+        private final Program program;
+        /** The resolved entry address execution starts at. */
+        private final Address entry;
+        /** The program's language (SLEIGH spec driving the emulator). */
+        private final Language lang;
+        /** The space written strings are tracked and scanned in. */
+        private final AddressSpace space;
+        /** True when the language is big-endian (byte conversion flag). */
+        private final boolean bigEndian;
+
+        // clamped budgets for this run
+        private final long fuel;
+        private final long timeoutSecs;
+        private final long maxWriteBytes;
+        private final int maxStrings;
+        /** Per-address loop-iteration budget for this run. */
+        private final long revisitCap;
+
+        // request inputs
+        private final JsonObject registersArg;
+        private final JsonArray argsArg;
+        private final JsonArray buffersArg;
+
+        // write tracking state (armed only after setup writes are done)
+        private boolean armed = false;
+        private final TreeMap<Long, Long> writes = new TreeMap<>();
+        private long writeBytesTotal = 0;
+        private boolean ceilingHit = false;
+        private boolean rangesOverflowed = false;
+        /** True when the string cap silently dropped a recovered run. */
+        private boolean stringsDropped = false;
+        /** True when the scan budget clipped a written range mid-read. */
+        private boolean scanClipped = false;
+
+        // output accumulators
+        private final JsonArray strings = new JsonArray();
+        private final Set<String> seenStrings = new LinkedHashSet<>();
+        private final List<String> truncationNotes = new ArrayList<>();
+
+        /**
+         * Parse and clamp the request against the hard caps.
+         *
+         * @param program the current program
+         * @param entry the resolved entry address
+         * @param args the raw request arguments
+         */
+        EmulationDriver(Program program, Address entry, JsonObject args) {
+            this.program = program;
+            this.entry = entry;
+            this.lang = program.getLanguage();
+            this.space = lang.getDefaultSpace();
+            this.bigEndian = lang.isBigEndian();
+            // clamp every budget into its allowed window
+            this.fuel = clamp(getLong(args, "fuel", FUEL_DEFAULT), 1, FUEL_MAX);
+            this.timeoutSecs = clamp(getLong(args, "timeout_secs", TIMEOUT_SECS_DEFAULT), 1, TIMEOUT_SECS_MAX);
+            this.maxWriteBytes = clamp(getLong(args, "max_write_bytes", WRITE_BYTES_MAX), 1, WRITE_BYTES_MAX);
+            this.maxStrings = (int) clamp(getLong(args, "max_strings", MAX_STRINGS), 1, MAX_STRINGS);
+            this.revisitCap = clamp(getLong(args, "revisit_cap", REVISIT_CAP), 1, REVISIT_CAP_MAX);
+            this.registersArg = args.has("registers") && args.get("registers").isJsonObject()
+                ? args.getAsJsonObject("registers") : new JsonObject();
+            this.argsArg = args.has("args") && args.get("args").isJsonArray()
+                ? args.getAsJsonArray("args") : new JsonArray();
+            this.buffersArg = args.has("buffers") && args.get("buffers").isJsonArray()
+                ? args.getAsJsonArray("buffers") : new JsonArray();
+        }
+
+        /** Clamp a value into an inclusive window. */
+        private static long clamp(long value, long min, long max) {
+            return Math.max(min, Math.min(max, value));
+        }
+
+        /** Read a long argument that may be a number or a decimal/hex string. */
+        private static long getLong(JsonObject args, String key, long defaultVal) {
+            if (args == null || !args.has(key) || args.get(key).isJsonNull()) return defaultVal;
+            JsonElement el = args.get(key);
+            if (el.getAsJsonPrimitive().isNumber()) return el.getAsLong();
+            String s = el.getAsString().trim();
+            if (s.toLowerCase().startsWith("0x")) return Long.parseUnsignedLong(s.substring(2), 16);
+            return Long.parseLong(s);
+        }
+
+        /** Parse an address string as hex, with or without a 0x prefix. */
+        private static long parseHexAddress(String text) {
+            String s = text.trim().toLowerCase();
+            if (s.startsWith("0x")) s = s.substring(2);
+            return Long.parseUnsignedLong(s, 16);
+        }
+
+        /** Decode a hex string (optionally 0x-prefixed) into bytes. */
+        private static byte[] decodeHex(String hex) {
+            String stripped = hex.replace("0x", "").replace(" ", "");
+            if (stripped.length() % 2 != 0 || !stripped.matches("[0-9a-fA-F]*")) {
+                throw new IllegalArgumentException("buffer bytes_hex is not valid hex");
+            }
+            byte[] out = new byte[stripped.length() / 2];
+            for (int i = 0; i < out.length; i++) {
+                out[i] = (byte) Integer.parseInt(stripped.substring(i * 2, i * 2 + 2), 16);
+            }
+            return out;
+        }
+
+        /**
+         * Record one concrete memory write from the emulator.
+         *
+         * Only fires once armed (so image/stack/arg setup is not counted) and
+         * only for loaded-memory writes in the tracked space (registers and
+         * unique space are the thread's own scratch, never string output).
+         */
+        private void recordWrite(Address address, int size) {
+            // ignore setup writes and non-memory (register/unique/const) writes
+            if (!armed || size <= 0 || !address.getAddressSpace().equals(space)) {
+                return;
+            }
+            // count every byte toward the write ceiling
+            writeBytesTotal += size;
+            if (writeBytesTotal > maxWriteBytes) {
+                ceilingHit = true;
+            }
+            // coalesce into the sorted interval map unless the range cap is hit
+            if (writes.size() >= MAX_WRITE_RANGES) {
+                rangesOverflowed = true;
+                return;
+            }
+            long start = address.getOffset();
+            long end = start + size;
+            if (end < start) {
+                // offset wrap at the top of the space; skip rather than corrupt the map
+                return;
+            }
+            // merge with a predecessor range that reaches this write
+            Map.Entry<Long, Long> prev = writes.floorEntry(start);
+            if (prev != null && prev.getValue() >= start) {
+                start = prev.getKey();
+                end = Math.max(prev.getValue(), end);
+            }
+            // swallow every successor range the merged interval now covers
+            Map.Entry<Long, Long> next = writes.ceilingEntry(start);
+            while (next != null && next.getKey() <= end) {
+                end = Math.max(end, next.getValue());
+                writes.remove(next.getKey());
+                next = writes.ceilingEntry(start);
+            }
+            writes.put(start, end);
+        }
+
+        /** Run the emulation and build the response object. */
+        JsonObject run() throws Exception {
+            // refuse pathological images instead of ballooning the JVM heap
+            long imageBytes = 0;
+            for (MemoryBlock block : program.getMemory().getBlocks()) {
+                if (block.isInitialized()) imageBytes += block.getSize();
+            }
+            if (imageBytes > IMAGE_BYTES_MAX) {
+                return errorObj("program memory map too large to emulate ("
+                    + imageBytes + " initialized bytes > " + IMAGE_BYTES_MAX + ")");
+            }
+
+            // the write tracker receives every state write; the delegating
+            // defaults route abstract-offset writes into this concrete overload,
+            // so overriding only it avoids double counting
+            PcodeEmulationCallbacks<byte[]> tracker = new PcodeEmulationCallbacks<byte[]>() {
+                @Override
+                public <A, U> void dataWritten(PcodeThread<byte[]> thread,
+                        PcodeExecutorStatePiece<A, U> piece, Address address, int size, U value) {
+                    recordWrite(address, size);
+                }
+            };
+
+            // fail-closed: force the userop library empty. The 12.x default is
+            // a factory lookup, not nil, so this override is what guarantees
+            // every CALLOTHER (syscall/cpuid/...) faults instead of running.
+            PcodeEmulator emu = new PcodeEmulator(lang, tracker) {
+                @Override
+                protected PcodeUseropLibrary<byte[]> createUseropLibrary() {
+                    return PcodeUseropLibrary.nil();
+                }
+            };
+
+            // copy the program image into the emulator's own byte state
+            EmulatorUtilities.loadProgram(emu, program);
+            PcodeExecutorState<byte[]> state = emu.getSharedState();
+
+            // reserve a synthetic stack outside the image and derive the layout
+            AddressRange stackRange = EmulatorUtilities.chooseStackRange(program, entry, STACK_SIZE);
+            long spOffset = (stackRange.getMaxAddress().getOffset() - 0xFFFL) & ~0xFL;
+            long sentinelOffset = stackRange.getMinAddress().getOffset();
+            Address sentinel = space.getAddress(sentinelOffset);
+            int ptrSize = program.getDefaultPointerSize();
+            if (ptrSize <= 0 || ptrSize > 8) ptrSize = 8;
+
+            // place caller buffers (explicit address, or auto in free space)
+            AddressSet occupied = new AddressSet(program.getMemory());
+            occupied.add(stackRange);
+            JsonArray placedBuffers = new JsonArray();
+            List<long[]> bufferRanges = new ArrayList<>();
+            if (buffersArg.size() > MAX_BUFFERS) {
+                return errorObj("too many buffers (max " + MAX_BUFFERS + ")");
+            }
+            for (JsonElement el : buffersArg) {
+                JsonObject buf = el.getAsJsonObject();
+                byte[] data = decodeHex(buf.get("bytes_hex").getAsString());
+                if (data.length == 0 || data.length > BUFFER_BYTES_MAX) {
+                    return errorObj("buffer size must be 1.." + BUFFER_BYTES_MAX + " bytes");
+                }
+                // explicit placement when given, else first free gap
+                Address at;
+                if (buf.has("address") && !buf.get("address").isJsonNull()) {
+                    // buffer addresses are addresses, never immediates: a bare
+                    // string parses as hex, matching the response's own format
+                    JsonElement addrEl = buf.get("address");
+                    long addrOff = addrEl.getAsJsonPrimitive().isNumber()
+                        ? addrEl.getAsLong()
+                        : parseHexAddress(addrEl.getAsString());
+                    at = space.getAddress(addrOff);
+                } else {
+                    at = findFree(occupied, data.length);
+                }
+                state.setConcrete(at, data);
+                occupied.add(at, at.add(data.length - 1));
+                bufferRanges.add(new long[] { at.getOffset(), data.length });
+                JsonObject placed = new JsonObject();
+                placed.addProperty("address", at.toString());
+                placed.addProperty("size", data.length);
+                placedBuffers.add(placed);
+            }
+
+            // write the sentinel return address at [SP]
+            state.setConcrete(space.getAddress(spOffset),
+                Utils.longToBytes(sentinelOffset, ptrSize, bigEndian));
+
+            // boot a thread at the entry with default disassembly context
+            PcodeThread<byte[]> thread = emu.newThread();
+            thread.overrideCounter(entry);
+            thread.overrideContextWithDefault();
+            thread.reInitialize();
+            PcodeExecutorState<byte[]> tstate = thread.getState();
+
+            // point the stack pointer into the synthetic stack
+            Register spReg = program.getCompilerSpec().getStackPointer();
+            if (spReg == null) {
+                return errorObj("language defines no stack pointer; cannot emulate");
+            }
+            int spSize = (spReg.getBitLength() + 7) / 8;
+            tstate.setVar(spReg, Utils.longToBytes(spOffset, spSize, bigEndian));
+
+            // place positional args per calling convention (x86/x64 only)
+            if (argsArg.size() > 0) {
+                String error = placeArgs(state, tstate, spOffset, ptrSize);
+                if (error != null) return errorObj(error);
+            }
+
+            // apply caller register overrides last so they always win
+            for (String name : registersArg.keySet()) {
+                Register reg = resolveRegister(name);
+                if (reg == null) return errorObj("unknown register: " + name);
+                int size = (reg.getBitLength() + 7) / 8;
+                tstate.setVar(reg, Utils.longToBytes(getLong(registersArg, name, 0), size, bigEndian));
+            }
+
+            // setup is done: start charging writes to the run
+            armed = true;
+
+            // the budgeted step loop; the deadline here is the primary wall
+            // clock (the bridge is single-threaded, so a hung run must stop
+            // itself -- the Rust read timeout is only the backstop)
+            String reason = null;
+            String reasonValue = null;
+            String stopDetail = null;
+            long steps = 0;
+            HashMap<Long, Integer> visits = new HashMap<>();
+            long deadline = System.nanoTime() + timeoutSecs * 1_000_000_000L;
+            while (true) {
+                // a popped sentinel means the entry function returned cleanly
+                Address pc = thread.getCounter();
+                if (pc.equals(sentinel)) {
+                    reason = "return_reached";
+                    break;
+                }
+                // budget gates, checked before every instruction
+                if (steps >= fuel) {
+                    reason = "fuel_exhausted";
+                    break;
+                }
+                if (ceilingHit) {
+                    reason = "fuel_exhausted";
+                    stopDetail = "write ceiling (" + maxWriteBytes + " bytes) hit";
+                    break;
+                }
+                int seen = visits.merge(pc.getOffset(), 1, Integer::sum);
+                if (seen > revisitCap) {
+                    reason = "fuel_exhausted";
+                    stopDetail = "address revisit cap (" + revisitCap + ") at " + pc;
+                    break;
+                }
+                if (System.nanoTime() > deadline) {
+                    reason = "timeout";
+                    break;
+                }
+                // one instruction, with every failure mapped to a stop reason;
+                // the executor wraps link/access faults inside a generic
+                // PcodeExecutionException, so classify by the cause chain
+                try {
+                    thread.stepInstruction();
+                } catch (PcodeExecutionException e) {
+                    Throwable walk = e;
+                    reason = "error";
+                    reasonValue = e.getMessage();
+                    while (walk != null) {
+                        if (walk instanceof SleighLinkException) {
+                            // fail-closed userop refusal (syscall/cpuid/...)
+                            reason = "unimplemented_op";
+                            reasonValue = useropName(walk.getMessage());
+                            break;
+                        }
+                        if (walk instanceof AccessPcodeExecutionException) {
+                            reason = "unmapped_access";
+                            reasonValue = String.valueOf(thread.getCounter());
+                            stopDetail = walk.getMessage();
+                            break;
+                        }
+                        if (walk instanceof DecodePcodeExecutionException) {
+                            reason = "unmapped_access";
+                            reasonValue = String.valueOf(thread.getCounter());
+                            stopDetail = "instruction decode failed: " + walk.getMessage();
+                            break;
+                        }
+                        walk = walk.getCause();
+                    }
+                    break;
+                } catch (Exception e) {
+                    reason = "error";
+                    reasonValue = e.getClass().getSimpleName() + ": " + e.getMessage();
+                    break;
+                }
+                steps++;
+            }
+
+            // harvest printable runs from everything the run actually wrote
+            extractStrings(state);
+
+            // assemble the response
+            JsonObject result = new JsonObject();
+            JsonObject stop = new JsonObject();
+            // the payload-carrying Rust stop variants require a value member
+            if (reasonValue == null && !"return_reached".equals(reason)
+                    && !"fuel_exhausted".equals(reason) && !"timeout".equals(reason)) {
+                reasonValue = "unknown";
+            }
+            stop.addProperty("reason", reason);
+            if (reasonValue != null) stop.addProperty("value", reasonValue);
+            result.add("stop", stop);
+            if (stopDetail != null) result.addProperty("stop_detail", stopDetail);
+            result.addProperty("steps", steps);
+            result.add("strings", strings);
+            // report the first coalesced write ranges (bounded)
+            JsonArray writesOut = new JsonArray();
+            for (Map.Entry<Long, Long> range : writes.entrySet()) {
+                if (writesOut.size() >= MAX_REPORTED_WRITES) {
+                    truncationNotes.add("write ranges capped at " + MAX_REPORTED_WRITES);
+                    break;
+                }
+                JsonObject w = new JsonObject();
+                w.addProperty("address", space.getAddress(range.getKey()).toString());
+                w.addProperty("size", range.getValue() - range.getKey());
+                writesOut.add(w);
+            }
+            if (rangesOverflowed) {
+                truncationNotes.add("write-range tracking capped at " + MAX_WRITE_RANGES + " ranges");
+            }
+            result.add("writes", writesOut);
+            result.addProperty("write_bytes_total", writeBytesTotal);
+            result.add("buffers", placedBuffers);
+            result.add("registers", finalRegisters(tstate, thread));
+            if (!truncationNotes.isEmpty()) {
+                result.addProperty("truncated", String.join("; ", truncationNotes));
+            }
+            return result;
+        }
+
+        /** Build an error result in the handler's envelope shape. */
+        private static JsonObject errorObj(String message) {
+            JsonObject result = new JsonObject();
+            result.addProperty("error", message);
+            return result;
+        }
+
+        /** Pull the userop name out of a SleighLinkException message. */
+        private static String useropName(String message) {
+            if (message == null) return "unknown";
+            Matcher m = Pattern.compile("userop '([^']+)'").matcher(message);
+            return m.find() ? m.group(1) : message;
+        }
+
+        /** Resolve a register by name, tolerating lowercase input. */
+        private Register resolveRegister(String name) {
+            Register reg = lang.getRegister(name);
+            if (reg == null) reg = lang.getRegister(name.toUpperCase());
+            return reg;
+        }
+
+        /** Find a free, 16-aligned range of the given size outside `occupied`. */
+        private Address findFree(AddressSet occupied, long size) {
+            // search above the null page, like EmulatorUtilities' stack chooser
+            AddressSet eligible = new AddressSet(space.getAddress(0x1000), space.getMaxAddress());
+            for (AddressRange candidate : new DifferenceAddressSetView(eligible, occupied)) {
+                long base = (candidate.getMinAddress().getOffset() + 0xFL) & ~0xFL;
+                long room = candidate.getMaxAddress().getOffset() - base + 1;
+                if (room >= size + 16) {
+                    return space.getAddress(base);
+                }
+            }
+            throw new IllegalArgumentException("no free emulated memory for an auto-placed buffer");
+        }
+
+        /**
+         * Write positional args per the platform calling convention.
+         *
+         * x86-32: everything on the stack right of the sentinel. x64: the
+         * leading args in registers (Microsoft or System V order by executable
+         * format), the rest spilled after the shadow space / return slot.
+         * Returns an error message for unsupported setups, null on success.
+         */
+        private String placeArgs(PcodeExecutorState<byte[]> state,
+                PcodeExecutorState<byte[]> tstate, long spOffset, int ptrSize) {
+            // v1 only knows the x86/x64 conventions; other args need `registers`
+            String processor = lang.getProcessor().toString();
+            if (!"x86".equalsIgnoreCase(processor)) {
+                return "positional args are implemented for x86/x64 only; "
+                    + "set registers explicitly for " + processor;
+            }
+            // bound the stack spill so args can never walk off the stack top
+            if (argsArg.size() > MAX_ARGS) {
+                return "too many positional args (max " + MAX_ARGS + ")";
+            }
+            // collect the raw argument values
+            List<Long> values = new ArrayList<>();
+            for (JsonElement el : argsArg) {
+                if (el.isJsonPrimitive() && el.getAsJsonPrimitive().isNumber()) {
+                    values.add(el.getAsLong());
+                } else {
+                    String s = el.getAsString().trim();
+                    values.add(s.toLowerCase().startsWith("0x")
+                        ? Long.parseUnsignedLong(s.substring(2), 16) : Long.parseLong(s));
+                }
+            }
+            if (ptrSize == 4) {
+                // cdecl/stdcall: args at [ESP+4], [ESP+8], ... (sentinel at [ESP])
+                for (int i = 0; i < values.size(); i++) {
+                    state.setConcrete(space.getAddress(spOffset + 4L * (i + 1)),
+                        Utils.longToBytes(values.get(i), 4, bigEndian));
+                }
+                return null;
+            }
+            // only the 64-bit flavor remains; 16-bit x86 has no convention here
+            if (ptrSize != 8) {
+                return "positional args need 32- or 64-bit x86 (pointer size "
+                    + ptrSize + "); set registers explicitly";
+            }
+            // x64: register args by platform flavor, spills on the stack
+            String fmt = program.getExecutableFormat();
+            boolean windows = fmt != null && fmt.contains("Portable Executable");
+            String[] regNames = windows
+                ? new String[] { "RCX", "RDX", "R8", "R9" }
+                : new String[] { "RDI", "RSI", "RDX", "RCX", "R8", "R9" };
+            long spillBase = windows ? spOffset + 8 + 32 : spOffset + 8;
+            for (int i = 0; i < values.size(); i++) {
+                if (i < regNames.length) {
+                    Register reg = resolveRegister(regNames[i]);
+                    tstate.setVar(reg, Utils.longToBytes(values.get(i), 8, bigEndian));
+                } else {
+                    long slot = spillBase + 8L * (i - regNames.length);
+                    state.setConcrete(space.getAddress(slot),
+                        Utils.longToBytes(values.get(i), 8, bigEndian));
+                }
+            }
+            return null;
+        }
+
+        /** Read back the architecture's interesting registers after the run. */
+        private JsonObject finalRegisters(PcodeExecutorState<byte[]> tstate,
+                PcodeThread<byte[]> thread) {
+            JsonObject out = new JsonObject();
+            // always report where execution stopped
+            out.addProperty("PC", thread.getCounter().toString());
+            // report the common integer registers plus any the caller set
+            List<String> names = new ArrayList<>();
+            int ptrSize = program.getDefaultPointerSize();
+            if ("x86".equalsIgnoreCase(lang.getProcessor().toString())) {
+                names.addAll(Arrays.asList(ptrSize == 8
+                    ? new String[] { "RAX", "RCX", "RDX", "RBX", "RSP", "RSI", "RDI", "R8", "R9" }
+                    : new String[] { "EAX", "ECX", "EDX", "EBX", "ESP", "ESI", "EDI" }));
+            } else {
+                Register sp = program.getCompilerSpec().getStackPointer();
+                if (sp != null) names.add(sp.getName());
+            }
+            for (String name : registersArg.keySet()) {
+                if (!names.contains(name)) names.add(name);
+            }
+            for (String name : names) {
+                Register reg = resolveRegister(name);
+                if (reg == null) continue;
+                byte[] raw = tstate.getVar(reg, PcodeExecutorStatePiece.Reason.INSPECT);
+                out.addProperty(reg.getName(),
+                    "0x" + Long.toHexString(Utils.bytesToLong(raw, raw.length, bigEndian)));
+            }
+            return out;
+        }
+
+        /** Scan every tracked written range for printable runs (bounded). */
+        private void extractStrings(PcodeExecutorState<byte[]> state) {
+            long scanned = 0;
+            for (Map.Entry<Long, Long> range : writes.entrySet()) {
+                // stop scanning once either output or scan budget is spent
+                if (strings.size() >= maxStrings) {
+                    truncationNotes.add("string extraction capped at " + maxStrings);
+                    break;
+                }
+                if (scanned >= MAX_SCAN_BYTES) {
+                    truncationNotes.add("scan budget (" + MAX_SCAN_BYTES + " bytes) spent");
+                    break;
+                }
+                long start = range.getKey();
+                long len = Math.min(range.getValue() - start, MAX_SCAN_BYTES - scanned);
+                if (len <= 0) continue;
+                // read the written bytes back out of the emulator state
+                byte[] data = new byte[(int) len];
+                int filled = 0;
+                while (filled < data.length) {
+                    int chunk = Math.min(64 * 1024, data.length - filled);
+                    byte[] part = state.getVar(space, start + filled, chunk, true,
+                        PcodeExecutorStatePiece.Reason.INSPECT);
+                    System.arraycopy(part, 0, data, filled, chunk);
+                    filled += chunk;
+                }
+                // a clipped read means the budget ran out inside this range
+                if (range.getValue() - start > len) {
+                    scanClipped = true;
+                }
+                scanned += len;
+                scanAscii(data, start);
+                scanUtf16(data, start);
+            }
+            // the loop only reports caps when another range follows; note
+            // budget exhaustion inside the final range here
+            if (stringsDropped && truncationNotes.stream()
+                    .noneMatch(n -> n.startsWith("string extraction capped"))) {
+                truncationNotes.add("string extraction capped at " + maxStrings);
+            }
+            if (scanClipped && truncationNotes.stream()
+                    .noneMatch(n -> n.startsWith("scan budget"))) {
+                truncationNotes.add("scan budget (" + MAX_SCAN_BYTES + " bytes) spent");
+            }
+        }
+
+        /** Emit printable-ASCII runs of at least the minimum length. */
+        private void scanAscii(byte[] data, long base) {
+            int runStart = -1;
+            for (int i = 0; i <= data.length; i++) {
+                boolean printable = i < data.length && data[i] >= 0x20 && data[i] <= 0x7e;
+                if (printable && runStart < 0) {
+                    runStart = i;
+                } else if (!printable && runStart >= 0) {
+                    addString(data, base + runStart, runStart, i - runStart, "ascii");
+                    runStart = -1;
+                }
+            }
+        }
+
+        /** Emit printable UTF-16LE runs of at least the minimum length. */
+        private void scanUtf16(byte[] data, long base) {
+            int runStart = -1;
+            for (int i = 0; i + 1 <= data.length; i += 2) {
+                boolean pair = i + 1 < data.length
+                    && data[i] >= 0x20 && data[i] <= 0x7e && data[i + 1] == 0;
+                if (pair && runStart < 0) {
+                    runStart = i;
+                } else if (!pair && runStart >= 0) {
+                    addUtf16(data, base, runStart, i);
+                    runStart = -1;
+                }
+            }
+            if (runStart >= 0) addUtf16(data, base, runStart, data.length & ~1);
+        }
+
+        /** Build and add one UTF-16LE run from its byte window. */
+        private void addUtf16(byte[] data, long base, int from, int to) {
+            int chars = (to - from) / 2;
+            if (chars < MIN_STRING_LEN) return;
+            StringBuilder sb = new StringBuilder(Math.min(chars, MAX_STRING_LEN));
+            for (int i = from; i < to && sb.length() < MAX_STRING_LEN; i += 2) {
+                sb.append((char) data[i]);
+            }
+            if (chars > MAX_STRING_LEN) truncationNotes.add("a string was clipped at " + MAX_STRING_LEN);
+            emit(base + from, sb.toString(), "utf-16le");
+        }
+
+        /** Clip, dedup, and emit one ASCII run. */
+        private void addString(byte[] data, long addr, int from, int len, String encoding) {
+            if (len < MIN_STRING_LEN) return;
+            int clipped = Math.min(len, MAX_STRING_LEN);
+            if (len > MAX_STRING_LEN) truncationNotes.add("a string was clipped at " + MAX_STRING_LEN);
+            emit(addr, new String(data, from, clipped, java.nio.charset.StandardCharsets.US_ASCII), encoding);
+        }
+
+        /** Append a recovered string row unless it is a duplicate or over cap. */
+        private void emit(long offset, String text, String encoding) {
+            if (strings.size() >= maxStrings) {
+                // remember the drop so the final-range cap note can fire
+                stringsDropped = true;
+                return;
+            }
+            // dedup identical text at the same address across scan passes
+            if (!seenStrings.add(offset + ":" + encoding + ":" + text)) return;
+            JsonObject row = new JsonObject();
+            row.addProperty("address", space.getAddress(offset).toString());
+            row.addProperty("text", text);
+            row.addProperty("encoding", encoding);
+            strings.add(row);
         }
     }
 }

@@ -139,6 +139,7 @@ fn requires_bridge(command: &Commands) -> bool {
             | Commands::Patch(_)
             | Commands::Script(_)
             | Commands::Disasm(_)
+            | Commands::Emulate(_)
             | Commands::Batch(_)
             | Commands::Stats(_)
             | Commands::Program(_)
@@ -159,6 +160,7 @@ fn extract_project_from_command(command: &Commands) -> Option<String> {
         Commands::Query(args) => args.project.clone(),
         Commands::Summary(args) => args.options.project.clone(),
         Commands::Decompile(args) => args.options.project.clone(),
+        Commands::Emulate(args) => args.options.project.clone(),
         Commands::Function(cmd) => match cmd {
             cli::FunctionCommands::List(opts) => opts.project.clone(),
             cli::FunctionCommands::Decompile(args) => args.options.project.clone(),
@@ -291,6 +293,7 @@ fn extract_program_from_command(command: &Commands) -> Option<String> {
         Commands::Query(args) => args.program.clone(),
         Commands::Summary(args) => args.options.program.clone(),
         Commands::Decompile(args) => args.options.program.clone(),
+        Commands::Emulate(args) => args.options.program.clone(),
         Commands::Function(cmd) => match cmd {
             cli::FunctionCommands::List(opts) => opts.program.clone(),
             cli::FunctionCommands::Decompile(args) => args.options.program.clone(),
@@ -427,6 +430,7 @@ fn extract_query_options(command: &Commands) -> Option<QueryOptions> {
         }),
         Commands::Summary(args) => Some(args.options.clone()),
         Commands::Decompile(args) => Some(args.options.clone()),
+        Commands::Emulate(args) => Some(args.options.clone()),
         Commands::Disasm(args) => Some(args.options.clone()),
         Commands::Stats(args) => Some(args.options.clone()),
         Commands::Function(cmd) => match cmd {
@@ -838,6 +842,8 @@ fn execute_via_bridge(
             args.with_vars,
             args.with_params,
         ),
+        Commands::Emulate(args) => build_emulate_payload(args)
+            .and_then(|payload| client.send_command("emulate", Some(payload))),
         Commands::Function(cmd) => {
             use cli::FunctionCommands;
             match cmd {
@@ -1869,6 +1875,69 @@ fn handle_project_command(cmd: cli::ProjectCommands) -> anyhow::Result<()> {
     }
 
     Ok(())
+}
+
+/// Parse one `--arg`/`--reg` numeric value (decimal, or hex with `0x`).
+///
+/// # Arguments
+///
+/// * `raw` - The value text exactly as the caller typed it
+fn parse_emulate_value(raw: &str) -> anyhow::Result<u64> {
+    let trimmed = raw.trim();
+    // accept 0x-prefixed hex alongside plain decimal
+    if let Some(hex) = trimmed
+        .strip_prefix("0x")
+        .or_else(|| trimmed.strip_prefix("0X"))
+    {
+        return u64::from_str_radix(hex, 16)
+            .map_err(|e| anyhow::anyhow!("invalid hex value '{}': {}", raw, e));
+    }
+    trimmed
+        .parse::<u64>()
+        .map_err(|e| anyhow::anyhow!("invalid value '{}': {}", raw, e))
+}
+
+/// Build the bridge `emulate` payload from the CLI arguments.
+///
+/// `--reg` entries are `NAME=VALUE`, `--buffer` entries are `[ADDR:]HEX`
+/// (without an address the bridge auto-places the buffer and reports where).
+///
+/// # Arguments
+///
+/// * `args` - The parsed `emulate` command arguments
+fn build_emulate_payload(args: &cli::EmulateArgs) -> anyhow::Result<serde_json::Value> {
+    use serde_json::json;
+    // positional argument values, in order
+    let mut values: Vec<u64> = Vec::new();
+    for raw in &args.args {
+        values.push(parse_emulate_value(raw)?);
+    }
+    // register overrides as a NAME -> VALUE map
+    let mut registers = serde_json::Map::new();
+    for raw in &args.registers {
+        let (name, value) = raw
+            .split_once('=')
+            .ok_or_else(|| anyhow::anyhow!("--reg wants NAME=VALUE, got '{}'", raw))?;
+        registers.insert(name.trim().to_string(), json!(parse_emulate_value(value)?));
+    }
+    // buffers as {address?, bytes_hex} rows
+    let mut buffers = Vec::new();
+    for raw in &args.buffers {
+        let (address, hex) = match raw.split_once(':') {
+            Some((addr, hex)) => (Some(addr.trim().to_string()), hex),
+            None => (None, raw.as_str()),
+        };
+        buffers.push(json!({"address": address, "bytes_hex": hex.trim()}));
+    }
+    Ok(json!({
+        "entry": args.resolved_target(),
+        "args": values,
+        "registers": registers,
+        "buffers": buffers,
+        "fuel": args.fuel,
+        "revisit_cap": args.revisit_cap,
+        "timeout_secs": args.timeout_secs,
+    }))
 }
 
 /// Check if a decompile result looks like .NET managed code and warn the user.

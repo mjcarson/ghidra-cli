@@ -51,6 +51,7 @@ groups. Each is a field on `Ghidra`:
 | `find` | `Find` | string, bytes, function, calls |
 | `graph` | `Graph` | calls, callers, callees, export |
 | `diff` | `Diff` | programs, functions |
+| `emulate` | `Emulation` | run (budgeted p-code emulation; recovers written strings) |
 | `patch` | `Patch` | bytes, nop, export |
 | `script` | `Script` | run, python, java, list |
 | `program` | `Programs` | list, open, close, delete, info, export |

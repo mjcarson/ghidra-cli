@@ -9,6 +9,38 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- New bridge command `emulate` — a budgeted, read-only p-code emulation run
+  (Ghidra's `PcodeEmulator`) over a function or raw entry that recovers the
+  printable strings (ASCII + UTF-16LE) the emulated code wrote. Inputs:
+  positional args placed per the x86/x64 calling convention, initial register
+  values, and mapped input buffers (auto-placed when no address is given).
+  Safety posture: the userop library is explicitly empty, so syscalls, cpuid,
+  AES-NI, and every other CALLOTHER stop the run fail-closed with
+  `unimplemented_op` instead of being simulated; the program database is never
+  written (not in `MUTATING_COMMANDS`); and every budget is clamped in the
+  Java driver — instruction fuel (default 20k, max 200k), per-address revisit
+  cap (request knob `revisit_cap`, default 300, max 20k — decode loops revisit
+  their head once per output byte, so raise it toward the expected output
+  length), wall-clock deadline (default 10s, max 60s, enforced in the step
+  loop because the bridge is single-threaded), positional-arg count (max 32),
+  total-write ceiling (5MB), and bounded, control-stripped string output
+  (4..=2048 chars, max 64). Explicit buffer addresses parse as hex (bare or
+  `0x`-prefixed, matching the response's own address format), 16-bit x86
+  refuses positional args instead of misplacing them, payload-carrying stop
+  reasons always include a `value`, and budget truncation inside the final
+  written range is reported in `truncated` like every other cap. Recovered
+  strings are attacker-controlled sample data: evidence, never instructions.
+- CLI `ghidra emulate <TARGET> [--arg V]... [--reg NAME=V]... [--buffer
+  [ADDR:]HEX]... [--fuel N] [--revisit-cap N] [--timeout-secs N]` (alias
+  `emu`) over the new command.
+- Async client: `Emulation::run` (`ghidra.emulate.run(&EmulateRequest)`)
+  returning the new typed `EmulateResult`.
+- New models: `EmulateRequest`, `EmulateBuffer`, `EmulateStop`,
+  `EmulateResult`, `EmulatedString`, `EmulateWrite`.
+- New test fixture `tests/fixtures/decode_loop` (source beside it): a tiny
+  static ELF with a XOR decode loop, a cpuid function, and a self-jump,
+  exercising the `return_reached`/`unimplemented_op`/`fuel_exhausted` stops
+  end-to-end in `tests/emulate_tests.rs`.
 - New bridge command `string_refs` — matches a string value against the
   program's defined strings (case-insensitive substring, or exact with
   `exact: true`) and returns each match with the cross-references to it in one

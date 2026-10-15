@@ -46,6 +46,37 @@ ghidra function disasm <target>
 `disasm`. Compact format renders each instruction as
 `address  bytes  mnemonic  operands`.
 
+## Emulation
+
+`ghidra emulate <TARGET>` (alias `emu`) runs the target in a budgeted,
+read-only p-code emulation and reports why it stopped, the memory it wrote,
+and the printable strings recovered from those writes — the fast way to see
+what a decode loop produces without running the sample.
+
+```bash
+# emulate a decoder and recover what it wrote
+ghidra emulate decode_config
+
+# sweep a config-field mapper over an ID with explicit inputs
+ghidra emulate map_field_id --arg 7 --reg EDX=0 --fuel 5000
+
+# map an input buffer for the function to transform (auto-placed)
+ghidra emulate decrypt_blob --buffer deadbeef00112233
+
+# decode a long string: raise the per-address loop budget toward its length
+ghidra emulate decrypt_blob --arg 0x30000000 --arg 500 \
+    --buffer 30000000:<hex> --revisit-cap 1000
+```
+
+Stop reasons: `return_reached` (clean return), `fuel_exhausted` (instruction
+budget, revisit cap, or write ceiling — see `stop_detail`), `timeout`,
+`unimplemented_op` (syscall/cpuid/... faulted the empty userop library),
+`unmapped_access`, `error`. Budgets are clamped server-side (fuel ≤ 200000,
+revisit cap ≤ 20000 — decode loops revisit their head once per output byte,
+so the 300 default stops strings past ~300 bytes, deadline ≤ 60s, writes ≤
+5MB, ≤ 64 strings of 4..=2048 chars, ≤ 32 positional args). See the command
+catalog and known-limitations pages for the full safety posture.
+
 ## Mutations
 
 ```bash

@@ -56,6 +56,7 @@ wrappers over these.
 | `read_memory` | Read bytes. |
 | `write_memory` | Write hex bytes at an address (`Memory.setBytes`). |
 | `search_memory` | Search memory for a byte/string pattern (`Memory.findBytes`), with `total`/`truncated`. |
+| `emulate` | Budgeted, read-only p-code emulation of a function/entry (`PcodeEmulator`); recovers the ASCII/UTF-16LE strings the run wrote. Empty userop library (syscall/cpuid/... stop as `unimplemented_op`), fuel/revisit/deadline/write-ceiling budgets clamped in the driver, never in `MUTATING_COMMANDS`. |
 | `symbol_list` | List symbols. |
 | `symbol_get` | Symbol details. |
 | `symbol_create` | Create symbol. |

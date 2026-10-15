@@ -46,6 +46,7 @@
 // `ghidra_cli::client::<Type>`.
 mod comments;
 mod diff;
+mod emulate;
 mod find;
 mod functions;
 mod graph;
@@ -75,6 +76,7 @@ use crate::models::{AnalyzeResult, ImportResult, ProgramInfo, Stats};
 
 pub use comments::Comments;
 pub use diff::Diff;
+pub use emulate::Emulation;
 pub use find::Find;
 pub use functions::Functions;
 pub use graph::Graph;
@@ -193,6 +195,8 @@ pub struct Ghidra {
     pub graph: Graph,
     /// Diff operations (`ghidra.diff.*`).
     pub diff: Diff,
+    /// Emulation operations (`ghidra.emulate.*`).
+    pub emulate: Emulation,
     /// Patch operations (`ghidra.patch.*`).
     pub patch: Patch,
     /// Script operations (`ghidra.script.*`).
@@ -279,6 +283,7 @@ impl Ghidra {
             find: Find::new(inner.clone()),
             graph: Graph::new(inner.clone()),
             diff: Diff::new(inner.clone()),
+            emulate: Emulation::new(inner.clone()),
             patch: Patch::new(inner.clone()),
             script: Script::new(inner.clone()),
             program: Programs::new(inner.clone()),

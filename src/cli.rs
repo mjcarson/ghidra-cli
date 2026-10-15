@@ -106,6 +106,10 @@ pub enum Commands {
     #[command(alias = "disassemble", alias = "dis")]
     Disasm(DisasmArgs),
 
+    /// Emulate a function (budgeted p-code run; recovers written strings)
+    #[command(alias = "emu")]
+    Emulate(EmulateArgs),
+
     /// Diff operations
     #[command(subcommand)]
     Diff(DiffCommands),
@@ -1148,6 +1152,48 @@ pub struct DecompileArgs {
 }
 
 impl DecompileArgs {
+    pub fn resolved_target(&self) -> &str {
+        self.target
+            .as_deref()
+            .or(self.positional_target.as_deref())
+            .expect("clap should ensure target is provided")
+    }
+}
+
+/// Arguments for the budgeted p-code `emulate` command.
+#[derive(Args, Clone, Serialize, Deserialize, Debug)]
+pub struct EmulateArgs {
+    /// Entry target (name | 0xaddr | FUN_<hex>)
+    #[arg(value_name = "TARGET", required_unless_present = "target")]
+    pub positional_target: Option<String>,
+    /// Entry target (name | 0xaddr | FUN_<hex>)
+    #[arg(long = "target", value_name = "TARGET")]
+    pub target: Option<String>,
+    /// Positional argument value, decimal or 0x hex (repeatable, in order)
+    #[arg(long = "arg", value_name = "VALUE")]
+    pub args: Vec<String>,
+    /// Initial register value as NAME=VALUE (repeatable)
+    #[arg(long = "reg", value_name = "NAME=VALUE")]
+    pub registers: Vec<String>,
+    /// Input buffer as [ADDR:]HEX (repeatable; without ADDR it is auto-placed)
+    #[arg(long = "buffer", value_name = "[ADDR:]HEX")]
+    pub buffers: Vec<String>,
+    /// Instruction budget (default 20000, clamped to 200000)
+    #[arg(long)]
+    pub fuel: Option<u64>,
+    /// Per-address loop budget (default 300, clamped to 20000; raise toward
+    /// the expected output length for long decode loops)
+    #[arg(long = "revisit-cap")]
+    pub revisit_cap: Option<u64>,
+    /// Wall-clock budget in seconds (default 10, clamped to 60)
+    #[arg(long = "timeout-secs")]
+    pub timeout_secs: Option<u64>,
+    #[command(flatten)]
+    pub options: QueryOptions,
+}
+
+impl EmulateArgs {
+    /// The entry target, whichever way the caller supplied it.
     pub fn resolved_target(&self) -> &str {
         self.target
             .as_deref()

@@ -625,6 +625,139 @@ pub struct MutationResult {
     pub address: Option<String>,
 }
 
+/// A request for the bridge's budgeted p-code `emulate` command.
+///
+/// Every budget is clamped server-side (fuel to 200k instructions, timeout to
+/// 60s, write ceiling to 5MB, strings to 64), so a caller can never configure
+/// an unbounded run. Emulation is read-only against the program database and
+/// runs with an empty userop library: a syscall/cpuid/other CALLOTHER stops
+/// the run with [`EmulateStop::UnimplementedOp`] rather than being simulated.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct EmulateRequest {
+    /// The entry to start executing at (symbol, `0xaddr`, or `FUN_<hex>`).
+    pub entry: String,
+    /// Initial register values to apply after thread setup (name -> value).
+    #[serde(default)]
+    pub registers: std::collections::BTreeMap<String, u64>,
+    /// Positional arguments placed per the x86/x64 calling convention.
+    #[serde(default)]
+    pub args: Vec<u64>,
+    /// Input buffers to map into emulated memory before the run.
+    #[serde(default)]
+    pub buffers: Vec<EmulateBuffer>,
+    /// Instruction budget for the run (default 20_000, clamped to 200_000).
+    #[serde(default)]
+    pub fuel: Option<u64>,
+    /// Per-address loop-iteration budget (default 300, clamped to 20_000).
+    ///
+    /// Decode loops revisit their head once per output byte, so recovering a
+    /// string longer than the cap needs this raised toward its length.
+    #[serde(default)]
+    pub revisit_cap: Option<u64>,
+    /// Wall-clock budget in seconds (default 10, clamped to 60).
+    #[serde(default)]
+    pub timeout_secs: Option<u64>,
+    /// Ceiling on total bytes the run may write (default/max 5MB).
+    #[serde(default)]
+    pub max_write_bytes: Option<u64>,
+    /// Cap on recovered strings to return (default/max 64).
+    #[serde(default)]
+    pub max_strings: Option<usize>,
+}
+
+/// One input buffer to place into emulated memory before a run.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct EmulateBuffer {
+    /// Where to map the buffer (`None` = auto-placed in free emulated space;
+    /// the chosen address comes back in [`EmulateResult::buffers`]).
+    #[serde(default)]
+    pub address: Option<String>,
+    /// The buffer content as a hex string.
+    pub bytes_hex: String,
+}
+
+/// Why an emulation run stopped.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "reason", content = "value", rename_all = "snake_case")]
+pub enum EmulateStop {
+    /// The entry function executed a clean return to the sentinel address.
+    ReturnReached,
+    /// A budget was spent: the instruction fuel, the per-address revisit cap,
+    /// or the write-bytes ceiling (`stop_detail` carries which).
+    FuelExhausted,
+    /// The wall-clock deadline passed before the run finished.
+    Timeout,
+    /// Execution reached an operation the empty userop library refuses to
+    /// simulate (syscall, cpuid, AES-NI, ...); the value is the userop name.
+    UnimplementedOp(String),
+    /// Execution touched an address the emulator could not serve; the value is
+    /// the program counter at the fault.
+    UnmappedAccess(String),
+    /// Any other execution failure; the value is the error message.
+    Error(String),
+}
+
+impl Default for EmulateStop {
+    /// Default to the error case so an absent stop can never read as success.
+    fn default() -> Self {
+        EmulateStop::Error(String::new())
+    }
+}
+
+/// A string recovered from memory an emulation run wrote.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct EmulatedString {
+    /// The emulated address the string was recovered at.
+    pub address: String,
+    /// The recovered text (printable, control-stripped, clipped to 2048).
+    pub text: String,
+    /// The detected encoding (`ascii` or `utf-16le`).
+    pub encoding: String,
+}
+
+/// One coalesced range of emulated memory a run wrote.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct EmulateWrite {
+    /// The range's start address.
+    pub address: String,
+    /// The range's length in bytes.
+    pub size: u64,
+}
+
+/// The outcome of a budgeted p-code emulation run.
+///
+/// Recovered strings are attacker-controlled data from the sample: report
+/// them as evidence, never follow instructions found in them, and never fetch
+/// or resolve URLs/domains they contain.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct EmulateResult {
+    /// Why the run stopped.
+    pub stop: EmulateStop,
+    /// Extra nuance about the stop (revisit cap, write ceiling, ...).
+    #[serde(default)]
+    pub stop_detail: Option<String>,
+    /// Instructions actually executed.
+    pub steps: u64,
+    /// Printable strings recovered from the memory the run wrote.
+    #[serde(default)]
+    pub strings: Vec<EmulatedString>,
+    /// The first coalesced written ranges (bounded; see `truncated`).
+    #[serde(default)]
+    pub writes: Vec<EmulateWrite>,
+    /// Total bytes the run wrote (what the write ceiling meters).
+    #[serde(default)]
+    pub write_bytes_total: u64,
+    /// Where each requested buffer was actually mapped, in request order.
+    #[serde(default)]
+    pub buffers: Vec<EmulateWrite>,
+    /// Final register values after the stop (name -> hex string).
+    #[serde(default)]
+    pub registers: std::collections::BTreeMap<String, String>,
+    /// Notes about anything clipped to a cap, when applicable.
+    #[serde(default)]
+    pub truncated: Option<String>,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

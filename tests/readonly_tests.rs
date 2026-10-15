@@ -634,6 +634,92 @@ fn test_xref_to() {
     }
 }
 
+/// An import name must resolve to its linkage surface (external location,
+/// thunk entries, GOT/IAT pointer slots) instead of erroring: sample_binary is
+/// dynamically linked against libc, and memcpy is called from everywhere in a
+/// Rust binary, so a bare `xref to memcpy` must return rows.
+#[test]
+#[serial]
+fn test_xref_to_import_name() {
+    require_ghidra!();
+    let harness = harness();
+
+    let result = ghidra(harness)
+        .arg("xref")
+        .arg("to")
+        .arg("memcpy")
+        .with_project(TEST_PROJECT, TEST_PROGRAM)
+        .json_format()
+        .run();
+
+    result.assert_success();
+
+    let xrefs: Vec<XRef> = result.json();
+    assert!(
+        !xrefs.is_empty(),
+        "memcpy is a libc import with callers; the linkage surface must yield rows"
+    );
+    // every row self-describes its target: a thunk row carries the thunk's
+    // function name, external/slot rows carry the queried import name
+    for xref in &xrefs {
+        let to_func = xref
+            .to_function
+            .as_deref()
+            .unwrap_or_default()
+            .to_lowercase();
+        assert!(
+            to_func.contains("memcpy"),
+            "import xref rows must name the import, got to_function: {:?}",
+            xref.to_function
+        );
+    }
+    // rows must be unique on (from, to, ref_type) — the aggregation dedupes
+    let mut keys: Vec<String> = xrefs
+        .iter()
+        .map(|x| format!("{}|{}|{}", x.from, x.to, x.ref_type))
+        .collect();
+    keys.sort();
+    let before = keys.len();
+    keys.dedup();
+    assert_eq!(before, keys.len(), "aggregated xref rows must be deduped");
+}
+
+/// Regression guard: a defined function queried BY NAME must behave exactly as
+/// before the import aggregation — every row points at the function's own
+/// entry, with no external/slot rows mixed in.
+#[test]
+#[serial]
+fn test_xref_to_defined_name_unchanged() {
+    require_ghidra!();
+    let harness = harness();
+
+    let addr = get_function_address(harness, TEST_PROJECT, TEST_PROGRAM, "add_numbers");
+
+    let result = ghidra(harness)
+        .arg("xref")
+        .arg("to")
+        .arg("add_numbers")
+        .with_project(TEST_PROJECT, TEST_PROGRAM)
+        .json_format()
+        .run();
+
+    result.assert_success();
+
+    let xrefs: Vec<XRef> = result.json();
+    assert!(
+        !xrefs.is_empty(),
+        "add_numbers should have incoming cross-references (called by main)"
+    );
+    // a defined non-import name has an empty linkage surface, so every row
+    // must still point at the function's own entry point
+    for xref in &xrefs {
+        assert_eq!(
+            xref.to, addr,
+            "defined-name xref rows must keep pointing at the entry point"
+        );
+    }
+}
+
 #[test]
 #[serial]
 fn test_xref_from() {

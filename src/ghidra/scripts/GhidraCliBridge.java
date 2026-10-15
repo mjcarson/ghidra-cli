@@ -1193,41 +1193,138 @@ public class GhidraCliBridge extends GhidraScript {
             return errorResult("No address provided");
         }
 
+        // Resolve the plain target first (hex address, defined symbol, function)
         Address addr = resolveAddress(addrStr);
-        if (addr == null) {
-            return errorResult(buildFunctionTargetHint(addrStr));
+
+        // Aggregate the full target surface: the resolved address plus, when the
+        // name matches an import, its external linkage surface (external location,
+        // thunk entries, IAT pointer slots). A thunk hit still gains the IAT and
+        // external rows this way, and an IAT-only import resolves at all.
+        LinkedHashSet<Address> targets = new LinkedHashSet<>();
+        if (addr != null) {
+            targets.add(addr);
+        }
+        List<Address> linkage = collectImportLinkageTargets(addrStr.trim());
+        targets.addAll(linkage);
+
+        if (targets.isEmpty()) {
+            return errorResult(buildFunctionTargetHint(addrStr)
+                    + ". If this is an import, the name must match the external"
+                    + " symbol exactly (see the imports list)");
         }
 
         JsonArray xrefs = new JsonArray();
         ReferenceManager refMgr = currentProgram.getReferenceManager();
         FunctionManager fm = currentProgram.getFunctionManager();
+        // dedupe rows across targets: the same reference row can be reached
+        // through more than one surface when thunk and slot addresses coincide
+        HashSet<String> seen = new HashSet<>();
 
-        for (Reference ref : refMgr.getReferencesTo(addr)) {
-            Address fromAddr = ref.getFromAddress();
-            Function fromFunc = fm.getFunctionContaining(fromAddr);
-            Function toFunc = fm.getFunctionContaining(addr);
+        for (Address target : targets) {
+            Function toFunc = fm.getFunctionContaining(target);
+            for (Reference ref : refMgr.getReferencesTo(target)) {
+                Address fromAddr = ref.getFromAddress();
+                String key = fromAddr + "|" + target + "|" + ref.getReferenceType();
+                if (!seen.add(key)) {
+                    continue;
+                }
+                Function fromFunc = fm.getFunctionContaining(fromAddr);
 
-            JsonObject xrefData = new JsonObject();
-            xrefData.addProperty("from", fromAddr.toString());
-            xrefData.addProperty("to", addr.toString());
-            xrefData.addProperty("ref_type", ref.getReferenceType().toString());
-            if (fromFunc != null) {
-                xrefData.addProperty("from_function", fromFunc.getName());
-            } else {
-                xrefData.add("from_function", JsonNull.INSTANCE);
+                JsonObject xrefData = new JsonObject();
+                xrefData.addProperty("from", fromAddr.toString());
+                xrefData.addProperty("to", target.toString());
+                xrefData.addProperty("ref_type", ref.getReferenceType().toString());
+                if (fromFunc != null) {
+                    xrefData.addProperty("from_function", fromFunc.getName());
+                } else {
+                    xrefData.add("from_function", JsonNull.INSTANCE);
+                }
+                if (toFunc != null) {
+                    xrefData.addProperty("to_function", toFunc.getName());
+                } else if (linkage.contains(target)) {
+                    // external locations and IAT slots have no containing
+                    // function; name the queried import so rows self-describe
+                    xrefData.addProperty("to_function", addrStr.trim());
+                } else {
+                    xrefData.add("to_function", JsonNull.INSTANCE);
+                }
+                xrefs.add(xrefData);
             }
-            if (toFunc != null) {
-                xrefData.addProperty("to_function", toFunc.getName());
-            } else {
-                xrefData.add("to_function", JsonNull.INSTANCE);
-            }
-            xrefs.add(xrefData);
         }
 
         JsonObject result = new JsonObject();
         result.add("xrefs", xrefs);
         result.addProperty("count", xrefs.size());
         return result;
+    }
+
+    // Collect an import name's full linkage surface: the external location
+    // addresses matching the name, every thunk function that forwards to it,
+    // and the IAT pointer slots holding it. resolveAddress deliberately skips
+    // external addresses for every other command; xrefs semantics are the one
+    // place the linkage surface IS the answer, so the lookup lives here.
+    private List<Address> collectImportLinkageTargets(String name) {
+        List<Address> targets = new ArrayList<>();
+        if (currentProgram == null || name == null || name.isEmpty()) {
+            return targets;
+        }
+
+        SymbolTable symbolTable = currentProgram.getSymbolTable();
+        ExternalManager extMgr = currentProgram.getExternalManager();
+        ReferenceManager refMgr = currentProgram.getReferenceManager();
+        Listing listing = currentProgram.getListing();
+
+        // accept the qualified library::name form the imports list renders
+        String bareName = name;
+        String libFilter = null;
+        int sep = name.lastIndexOf("::");
+        if (sep > 0) {
+            libFilter = name.substring(0, sep);
+            bareName = name.substring(sep + 2);
+        }
+
+        SymbolIterator extSymbols = symbolTable.getExternalSymbols();
+        while (extSymbols.hasNext()) {
+            Symbol symbol = extSymbols.next();
+            if (!symbol.getName().equals(bareName)) {
+                continue;
+            }
+            ExternalLocation extLoc = extMgr.getExternalLocation(symbol);
+            if (extLoc == null) {
+                continue;
+            }
+            if (libFilter != null && !libFilter.equalsIgnoreCase(extLoc.getLibraryName())) {
+                continue;
+            }
+
+            // the external location itself: direct external references land here
+            Address extAddr = symbol.getAddress();
+            if (extAddr != null) {
+                targets.add(extAddr);
+
+                // IAT/GOT pointer slots: data locations referencing the external
+                for (Reference ref : refMgr.getReferencesTo(extAddr)) {
+                    Address from = ref.getFromAddress();
+                    // a pointer slot is data, not code — instructions are call sites
+                    if (from != null && from.isMemoryAddress()
+                            && listing.getInstructionAt(from) == null) {
+                        targets.add(from);
+                    }
+                }
+            }
+
+            // thunk functions: call sites usually reference the thunk entry
+            Function extFunc = extLoc.getFunction();
+            if (extFunc != null) {
+                Address[] thunks = extFunc.getFunctionThunkAddresses(true);
+                if (thunks != null) {
+                    for (Address thunk : thunks) {
+                        targets.add(thunk);
+                    }
+                }
+            }
+        }
+        return targets;
     }
 
     private JsonObject handleXrefsFrom(JsonObject args) {

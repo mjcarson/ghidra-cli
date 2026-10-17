@@ -1390,6 +1390,50 @@ fn resolve_install(explicit: Option<&Path>, config: &Config) -> Result<PathBuf> 
         })
 }
 
+/// Stop the bridge for a project if one is currently running.
+///
+/// Resolves the project's on-disk path exactly like
+/// [`GhidraBuilder::connect`]/[`GhidraBuilder::import`] do (the persisted
+/// config, the optional projects-dir override, and the `GHIDRA_PROJECT_DIR`
+/// environment variable), so the discovery files probed are the same ones a
+/// bridge started through this crate would have written. A missing or dead
+/// bridge is not an error: the function simply reports that nothing was
+/// stopped.
+///
+/// This is synchronous (file probes plus bounded process waits); async
+/// callers should wrap it in `tokio::task::spawn_blocking`.
+///
+/// # Arguments
+///
+/// * `projects_dir` - Optional override for the configured projects directory
+/// * `project` - The project name (or absolute project path) whose bridge to stop
+///
+/// # Examples
+///
+/// ```no_run
+/// # fn demo() -> anyhow::Result<()> {
+/// let stopped = ghidra_cli::client::stop_bridge_if_running(None, "myproj")?;
+/// println!("stopped a running bridge: {stopped}");
+/// # Ok(()) }
+/// ```
+#[instrument(skip_all, err(Debug))]
+pub fn stop_bridge_if_running(projects_dir: Option<&Path>, project: &str) -> Result<bool> {
+    // resolve the project path through the same config/env logic the
+    // connect/import paths use, so we probe the discovery files a live
+    // bridge actually wrote
+    let config = load_config(projects_dir)?;
+    let project_path = resolve_project_path(Some(project), &config)?;
+    // a bridge counts as running only when its port/pid files name a live,
+    // connectable process; anything else means there is nothing to stop
+    if bridge::is_bridge_running(&project_path).is_none() {
+        return Ok(false);
+    }
+    // stop the live bridge: graceful TCP shutdown first, then escalating
+    // signals, then discovery-file cleanup
+    bridge::stop_bridge(&project_path)?;
+    Ok(true)
+}
+
 /// Whether a Ghidra project already exists on disk for the given path.
 ///
 /// analyzeHeadless materializes a project as sibling `<name>.gpr`/`<name>.rep`
@@ -1773,5 +1817,69 @@ mod tests {
             .await;
         inner.track_program("program_close", None, &json!({})).await;
         assert!(inner.current_program.lock().await.is_none());
+    }
+
+    /// With no discovery files at all, stop-if-running stops nothing.
+    #[test]
+    fn stop_bridge_if_running_reports_nothing_to_stop() {
+        // an absolute project path is used verbatim by the resolver, so this
+        // test is immune to the GHIDRA_PROJECT_DIR environment variable
+        let project = scratch_project("stopif-none");
+        // no port/pid files exist for this project, so nothing is running
+        let stopped = stop_bridge_if_running(None, project.to_str().expect("utf8 path"))
+            .expect("probing a bridge-less project should succeed");
+        assert!(!stopped, "no bridge existed, so none should be stopped");
+    }
+
+    /// A live bridge found through its discovery files is stopped and reported.
+    #[cfg(unix)]
+    #[test]
+    fn stop_bridge_if_running_stops_a_live_bridge() {
+        use std::os::unix::process::CommandExt;
+        // stand in for the JVM with a sleeper in its OWN process group, so
+        // even the force-kill fallback can never signal the test runner
+        let mut child = std::process::Command::new("sleep")
+            .arg("30")
+            .process_group(0)
+            .spawn()
+            .expect("spawn sleeper");
+        let pid = child.id();
+        // the fake bridge answers requests and "exits" (kills the sleeper) on
+        // the shutdown command, like a real bridge honoring a graceful stop
+        let victim = std::sync::Arc::new(std::sync::Mutex::new(Some(pid)));
+        let killer = std::sync::Arc::clone(&victim);
+        let port = fake_bridge(move |_, stream| {
+            // read the request line; the liveness probe sends nothing
+            let mut reader = BufReader::new(stream.try_clone().expect("clone"));
+            let mut line = String::new();
+            let _ = reader.read_line(&mut line);
+            if !line.is_empty() {
+                // a real command arrived: die like a shut-down bridge would
+                if let Some(pid) = killer.lock().expect("victim lock").take() {
+                    unsafe { libc::kill(pid as i32, libc::SIGKILL) };
+                }
+                let mut stream = stream;
+                let _ = stream.write_all(b"{\"status\":\"success\",\"data\":{}}\n");
+            }
+        });
+        // publish the fake bridge through real discovery files (absolute
+        // project path keeps the resolver off the config/env entirely)
+        let project = scratch_project("stopif-live");
+        let files = FakeBridgeFiles::new(&project, port, pid);
+        // the live bridge must be found and stopped
+        let stopped = stop_bridge_if_running(None, project.to_str().expect("utf8 path"))
+            .expect("stopping a live bridge should succeed");
+        assert!(stopped, "a running bridge should be reported as stopped");
+        // the stop also cleaned the discovery files, so a re-probe is a no-op
+        assert!(bridge::is_bridge_running(&project).is_none());
+        let stopped_again = stop_bridge_if_running(None, project.to_str().expect("utf8 path"))
+            .expect("re-probing after the stop should succeed");
+        assert!(
+            !stopped_again,
+            "the second stop should find nothing running"
+        );
+        // reap the sleeper (already killed) and drop the file guard
+        let _ = child.wait();
+        drop(files);
     }
 }

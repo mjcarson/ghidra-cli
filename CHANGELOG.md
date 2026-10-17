@@ -9,6 +9,42 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- Library auto-recovery: builder-connected `Ghidra` handles now transparently
+  restart a crashed bridge JVM (default on; `GhidraBuilder::auto_recover(false)`
+  opts out, and port-only `connect_to_port` handles never recover). On a
+  disconnect-class fault the send path confirms the bridge's real state first —
+  a busy-but-alive bridge (`Unresponsive`) is never respawned; an externally
+  restarted bridge is adopted by port — then restarts a dead bridge (settling
+  2s, reusing `ensure_bridge_running`), re-opens the program the handle last
+  had current, and retries the command once **only** when it is on an explicit
+  allowlist of retry-safe commands (read-only queries plus idempotent
+  mutations: renames, comments, set-signature/type, `open_program`,
+  `program_save`). Non-retry-safe operations (`import`, `analyze`, `script_*`,
+  `batch`, `patch_*`, creates/deletes, ...) fail after the restart with a
+  downcastable `BridgeIpcError::BridgeRestarted` telling the caller to
+  re-issue them. At most one restart is attempted per command.
+  `Ghidra::recovery_count()` reports how many bridges the handle restarted and
+  `Ghidra::port()` tracks the post-restart port.
+- Typed IPC errors: new `ghidra_cli::ipc::error::BridgeIpcError` classifies
+  every async-transport fault (`ConnectRefused`, `ConnectTimeout`,
+  `PeerClosedEof`, `ReadTimeout`, `Io`, `Protocol`, `Bridge`,
+  `BridgeRestarted`) with `is_disconnect()` flagging the recovery-eligible
+  ones. Public APIs still return `anyhow::Result`; the typed value is
+  recoverable via `err.downcast_ref::<BridgeIpcError>()`, and `Display` text
+  preserves the previous untyped messages. The sync CLI client is unchanged.
+- `GhidraBuilder::op_timeout(Duration)` — a per-handle ceiling on long
+  operations (import/analyze/script); unset keeps the `GHIDRA_CLI_OP_TIMEOUT`
+  env behavior, so the CLI is unaffected.
+- Long-op liveness watchdog: the facade's long operations now read the
+  response in 60s slices and check the bridge PID between slices
+  (`AsyncBridgeClient::send_command_watched`), so a killed/wedged JVM whose
+  socket never closes surfaces as a disconnect (feeding recovery) instead of
+  hanging an unbounded read forever.
+- Ignored live test `tests/auto_recovery_live.rs` (`cargo test --test
+  auto_recovery_live -- --ignored`): boots a throwaway `/tmp` project over
+  `/bin/true`, `kill -9`s the bridge JVM via its own PID file, and asserts
+  transparent recovery for reads plus the `BridgeRestarted` re-issue marker
+  for `analyze`.
 - New bridge command `emulate` — a budgeted, read-only p-code emulation run
   (Ghidra's `PcodeEmulator`) over a function or raw entry that recovers the
   printable strings (ASCII + UTF-16LE) the emulated code wrote. Inputs:

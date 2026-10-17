@@ -28,11 +28,14 @@ println!("{} functions", funcs.len());
 | `.program(name)` | Program to open within the project. |
 | `.ghidra_install(dir)` | Override the Ghidra install directory. |
 | `.projects_dir(dir)` | Override the projects base directory. |
+| `.auto_recover(bool)` | Transparently restart a crashed bridge (default: `true`). |
+| `.op_timeout(duration)` | Cap long operations (default: unset — `GHIDRA_CLI_OP_TIMEOUT` env behavior). |
 | `.connect()` | Connect to (starting if needed) the bridge for the project. |
 | `.import(binary)` | Create a project by importing a binary, then connect. |
 
 You can also connect to a known port directly with
-`Ghidra::connect_to_port(port)`.
+`Ghidra::connect_to_port(port)`; such port-only handles know no project
+identity, so auto-recovery is forced off for them.
 
 ## Grouped sub-clients
 
@@ -77,8 +80,42 @@ let port = ghidra.port();                          // the bridge port in use
 lacks a typed wrapper — it maps directly onto the wire protocol described in
 [IPC & Wire Protocol](../architecture/ipc.md).
 
+## Crash auto-recovery
+
+Builder-connected handles self-heal when the bridge JVM dies mid-session
+(default on; opt out with `.auto_recover(false)`). When a command fails with a
+**disconnect** (connect refused/timeout, EOF, mid-exchange I/O fault — never a
+read timeout or a bridge-reported error), the handle:
+
+1. Confirms the bridge's real state via `bridge_status`. A **busy-but-alive**
+   bridge (`Unresponsive`) is never respawned — the command fails with a
+   "bridge is alive but not responding (busy); not restarting" context.
+2. If the bridge is **running on a different port** (someone else restarted
+   it), adopts that port. If it is **dead**, waits 2s for the killed JVM's
+   files to settle, restarts it via `ensure_bridge_running` (opening the
+   program the handle last had current), and re-opens that program.
+3. Retries the command **once**, and only if it is on an explicit allowlist of
+   retry-safe commands: read-only queries plus idempotent mutations (renames,
+   comments, set-signature/type, `open_program`, `program_save`). Everything
+   else — `import`, `analyze`, `script_*`, `batch`, `patch_*`, creates and
+   deletes — is **not** blind-retried: after the restart the call fails with a
+   downcastable `BridgeIpcError::BridgeRestarted` telling the caller to
+   re-issue the operation. At most one restart is attempted per command.
+
+The bridge auto-saves after every mutating command, so a crash loses at most
+the in-flight change. `Ghidra::recovery_count()` reports how many times the
+handle restarted a dead bridge, and `Ghidra::port()` always reflects the
+current (possibly post-restart) port. The CLI binary's behavior is unaffected:
+recovery lives entirely in the async library path.
+
 ## Transport
 
 The facade uses `AsyncBridgeClient` (Tokio-based) under the hood, with the same
 connection-per-request model and the same `GHIDRA_CLI_OP_TIMEOUT` behavior for
-long operations as the synchronous CLI client.
+long operations as the synchronous CLI client (`.op_timeout(...)` overrides the
+env var per handle). Transport faults are classified as typed
+`ghidra_cli::ipc::error::BridgeIpcError` values (recoverable from `anyhow`
+errors via `downcast_ref`), and long operations use a liveness-watched read:
+during silent 60s windows the bridge PID is checked so a killed/wedged JVM
+whose socket never closes feeds recovery instead of hanging an unbounded read
+forever.

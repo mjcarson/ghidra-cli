@@ -23,8 +23,13 @@ tests/
 ├── symbol_tests.rs      # Symbol operations
 ├── type_tests.rs        # Type operations
 ├── output_format_integration.rs  # Output format detection
+├── auto_recovery_live.rs # [ignored] kill -9 bridge crash auto-recovery (library facade)
 └── e2e.rs               # Lightweight smoke test
 ```
+
+`auto_recovery_live.rs` is `#[ignore]`d: it boots its own throwaway `/tmp`
+project and kill -9s that bridge's JVM, costing minutes of JVM launches. Run it
+explicitly with `cargo test --test auto_recovery_live -- --ignored`.
 
 ## Per-Suite Bridge Lifecycle
 

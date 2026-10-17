@@ -11,6 +11,7 @@ per transport.
 | `protocol.rs` | `BridgeRequest` / `BridgeResponse` — the wire-format structs. |
 | `client.rs` | `BridgeClient` — the synchronous client used by the CLI binary. |
 | `async_client.rs` | `AsyncBridgeClient` — the async client used by the `Ghidra` library facade. |
+| `error.rs` | `BridgeIpcError` — typed transport faults (constructed by the async client). |
 
 ## Wire format
 
@@ -63,6 +64,28 @@ objects are not thread-safe.
 | `shutdown` | Return `Ok({"status":"shutdown"})`. |
 | other | Return the `data` field (or empty `{}`). |
 
+## Typed transport errors (async client)
+
+The async client classifies every failure as a `BridgeIpcError` (`error.rs`),
+wrapped into the public `anyhow::Result` so callers can
+`err.downcast_ref::<BridgeIpcError>()`. Display text matches the historical
+untyped messages.
+
+| Variant | Meaning | `is_disconnect()` |
+|---------|---------|-------------------|
+| `ConnectRefused { port, source }` | Nothing listening on the recorded port. | yes |
+| `ConnectTimeout { port }` | TCP connect exceeded the 10s window. | yes |
+| `PeerClosedEof` | Peer closed without responding (crash mid-request; also synthesized when the liveness probe finds the bridge PID dead). | yes |
+| `Io(io::Error)` | Mid-exchange read/write fault. | yes |
+| `ReadTimeout { secs }` | Silent past the read deadline — the bridge is likely **busy**, not dead. | no |
+| `Protocol(serde_json::Error)` | Response line was not protocol JSON. | no |
+| `Bridge { message }` | The bridge answered `{"status":"error"}` — alive and responding. | no |
+| `BridgeRestarted { command }` | Auto-recovery restarted a crashed bridge but the command is not retry-safe; re-issue it. | no |
+
+`is_disconnect()` is the exact signal the `Ghidra` facade's auto-recovery acts
+on (see [The `Ghidra` Facade](../library/facade.md)). The sync client keeps its
+untyped `anyhow` errors — it is CLI-only and the CLI's behavior is unchanged.
+
 ## Timeouts
 
 Short interactive commands use a default read timeout; long operations
@@ -73,6 +96,12 @@ Short interactive commands use a default read timeout; long operations
   responds or the connection drops.
 - The sync and async helpers mirror each other exactly, so both transports
   behave identically.
+- The facade's long operations additionally use
+  `AsyncBridgeClient::send_command_watched`: the response wait is sliced into
+  60s windows and a liveness probe (bridge PID file + `kill(0)`) runs after
+  each silent window, so a dead-but-unclosed socket cannot hang an unbounded
+  read. The read loop is cancel-safe (chunked `read`, not `read_line`), so an
+  elapsing probe window never drops response bytes.
 
 ## Typed command methods
 

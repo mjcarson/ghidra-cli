@@ -16,8 +16,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   to stop paying the probe-and-relaunch cost on every subsequent command.
   Successful restarts keep incrementing `recovery_count()` only, and a
   startup-lock timeout (another process mid-launch on the same project) is
-  classified as transient contention and counted by neither — it heals by
-  itself once the other launch finishes or dies.
+  classified as transient contention and exempted — but only for two
+  consecutive timeouts: a lock that never frees (a killed holder whose
+  recorded pid was recycled defeats the stale-lock cleanup) counts from the
+  third timeout on, so callers' breakers still trip instead of paying a 60s
+  wait per command forever.
 - Library auto-recovery: builder-connected `Ghidra` handles now transparently
   restart a crashed bridge JVM (default on; `GhidraBuilder::auto_recover(false)`
   opts out, and port-only `connect_to_port` handles never recover). On a

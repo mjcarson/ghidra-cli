@@ -100,6 +100,16 @@ const LIVENESS_PROBE_INTERVAL: Duration = Duration::from_secs(60);
 /// JVM's port/PID/lock files and sockets settle before the restart.
 const RESTART_SETTLE_DELAY: Duration = Duration::from_secs(2);
 
+/// How many consecutive startup-lock timeouts stay exempt from the
+/// failed-recovery count.
+///
+/// Each timeout already cost its caller a 60s wait, so two tolerated
+/// timeouts cover any real concurrent launch (the 180s readiness window
+/// overlaps at most a couple of 60s waits); from the third on, the
+/// "contention" is evidently not healing and counts as a failed recovery so
+/// callers' breakers can trip instead of paying 60s per command forever.
+const CONTENTION_GRACE: u64 = 2;
+
 /// Whether a send path is a short interactive command or a long operation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum OpClass {
@@ -225,6 +235,13 @@ pub(crate) struct GhidraInner {
     /// How many times an auto-recovery restart of a dead bridge failed (the
     /// relaunch itself errored, so the bridge stayed down).
     failed_recoveries: AtomicU64,
+    /// How many CONSECUTIVE restart attempts timed out on the startup lock.
+    ///
+    /// Lock contention is exempt from `failed_recoveries` only within a
+    /// bounded grace streak: a lock that never frees (a SIGKILL'd holder
+    /// whose recorded pid was recycled to a long-lived process defeats the
+    /// stale-lock cleanup) must still trip a caller's breaker eventually.
+    lock_contended_streak: AtomicU64,
     /// Whether the send path may restart a dead bridge (builder knob; forced
     /// off when no project path is known).
     auto_recover: bool,
@@ -261,9 +278,36 @@ impl GhidraInner {
             current_program: Mutex::new(None),
             recovered: AtomicU64::new(0),
             failed_recoveries: AtomicU64::new(0),
+            lock_contended_streak: AtomicU64::new(0),
             auto_recover,
             op_timeout,
         }
+    }
+
+    /// Record one failed auto-recovery relaunch, classifying lock contention
+    ///
+    /// Pure startup-lock contention (another process mid-launch on this
+    /// project) heals by itself and is exempt from `failed_recoveries` --
+    /// but only for [`CONTENTION_GRACE`] consecutive timeouts: a lock that
+    /// never frees must still read as a failed recovery so callers' breakers
+    /// trip instead of paying a 60s wait on every command forever. Any
+    /// non-contention failure counts immediately and resets the streak.
+    ///
+    /// # Arguments
+    ///
+    /// * `err` - The error the relaunch attempt failed with
+    fn note_restart_failure(&self, err: &anyhow::Error) {
+        // contended timeouts ride the bounded grace streak
+        if err.downcast_ref::<bridge::StartupLockContended>().is_some() {
+            let streak = self.lock_contended_streak.fetch_add(1, Ordering::Relaxed) + 1;
+            if streak <= CONTENTION_GRACE {
+                return;
+            }
+        } else {
+            // a different failure class ends any contention streak
+            self.lock_contended_streak.store(0, Ordering::Relaxed);
+        }
+        self.failed_recoveries.fetch_add(1, Ordering::Relaxed);
     }
 
     /// The bridge port currently in use.
@@ -482,18 +526,10 @@ impl GhidraInner {
                 .await
                 {
                     Ok(Ok(port)) => port,
-                    // the restart failed: count it so callers can stop paying
-                    // for relaunch attempts that keep failing -- except pure
-                    // startup-lock contention (another process is mid-launch
-                    // on this project), which heals by itself and must not
-                    // read as "the environment cannot bring a bridge back"
+                    // the restart failed: classify and count it so callers
+                    // can stop paying for relaunch attempts that keep failing
                     Ok(Err(restart_err)) => {
-                        if restart_err
-                            .downcast_ref::<bridge::StartupLockContended>()
-                            .is_none()
-                        {
-                            self.failed_recoveries.fetch_add(1, Ordering::Relaxed);
-                        }
+                        self.note_restart_failure(&restart_err);
                         return Err(restart_err.context(format!(
                             "the bridge died during '{command}' ({err}) and the automatic \
                              restart failed"
@@ -506,9 +542,12 @@ impl GhidraInner {
                     }
                 };
 
-                // adopt the fresh port and count the recovery
+                // adopt the fresh port and count the recovery; a real
+                // restart also proves the startup lock frees, so the
+                // contention grace streak resets
                 self.port.store(port, Ordering::Release);
                 self.recovered.fetch_add(1, Ordering::Relaxed);
+                self.lock_contended_streak.store(0, Ordering::Relaxed);
 
                 // restore the program the handle had open (start mode already
                 // opens it, but this also covers the project-mode restart and
@@ -1763,6 +1802,31 @@ mod tests {
         );
         // the new port was still adopted so a re-issue goes to the live bridge
         assert_eq!(inner.port(), new_port);
+    }
+
+    /// Contention is exempt only within the grace streak; a never-freeing
+    /// lock still counts, and real failures count immediately.
+    #[test]
+    fn contention_grace_is_bounded() {
+        let inner = GhidraInner::dummy();
+        let contended =
+            || anyhow::Error::new(bridge::StartupLockContended).context("while restarting");
+        // the first two consecutive timeouts are exempt
+        inner.note_restart_failure(&contended());
+        inner.note_restart_failure(&contended());
+        assert_eq!(inner.failed_recoveries.load(Ordering::Relaxed), 0);
+        // the third and every further timeout count: the lock is not healing
+        inner.note_restart_failure(&contended());
+        inner.note_restart_failure(&contended());
+        assert_eq!(inner.failed_recoveries.load(Ordering::Relaxed), 2);
+        // a non-contention failure counts immediately and resets the streak,
+        // so a later lone timeout is exempt again
+        inner.lock_contended_streak.store(0, Ordering::Relaxed);
+        inner.failed_recoveries.store(0, Ordering::Relaxed);
+        inner.note_restart_failure(&anyhow::anyhow!("install dir missing"));
+        assert_eq!(inner.failed_recoveries.load(Ordering::Relaxed), 1);
+        inner.note_restart_failure(&contended());
+        assert_eq!(inner.failed_recoveries.load(Ordering::Relaxed), 1);
     }
 
     /// Startup-lock contention keeps its typed marker through context chains,

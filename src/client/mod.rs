@@ -222,6 +222,9 @@ pub(crate) struct GhidraInner {
     current_program: Mutex<Option<String>>,
     /// How many times this handle transparently restarted a dead bridge.
     recovered: AtomicU64,
+    /// How many times an auto-recovery restart of a dead bridge failed (the
+    /// relaunch itself errored, so the bridge stayed down).
+    failed_recoveries: AtomicU64,
     /// Whether the send path may restart a dead bridge (builder knob; forced
     /// off when no project path is known).
     auto_recover: bool,
@@ -257,6 +260,7 @@ impl GhidraInner {
             install_dir,
             current_program: Mutex::new(None),
             recovered: AtomicU64::new(0),
+            failed_recoveries: AtomicU64::new(0),
             auto_recover,
             op_timeout,
         }
@@ -478,12 +482,15 @@ impl GhidraInner {
                 .await
                 {
                     Ok(Ok(port)) => port,
-                    // the restart failed: report it, chained to the fault
+                    // the restart failed: count it so callers can stop paying
+                    // for relaunch attempts that keep failing, then report it
+                    // chained to the fault
                     Ok(Err(restart_err)) => {
+                        self.failed_recoveries.fetch_add(1, Ordering::Relaxed);
                         return Err(restart_err.context(format!(
                             "the bridge died during '{command}' ({err}) and the automatic \
                              restart failed"
-                        )))
+                        )));
                     }
                     Err(join_err) => {
                         return Err(anyhow::Error::new(err).context(format!(
@@ -798,6 +805,18 @@ impl Ghidra {
     pub fn recovery_count(&self) -> u64 {
         // expose the shared context's recovery counter
         self.inner.recovered.load(Ordering::Relaxed)
+    }
+
+    /// How many times this handle's auto-recovery FAILED to restart a dead
+    /// bridge (the relaunch itself errored, so the bridge stayed down).
+    ///
+    /// A non-zero count means the environment could not bring a bridge back
+    /// (broken install, resource exhaustion, a poisoned project): callers can
+    /// use it to stop paying the full probe-and-relaunch cost on every
+    /// subsequent command against a bridge that will not return.
+    pub fn failed_recovery_count(&self) -> u64 {
+        // expose the shared context's failed-recovery counter
+        self.inner.failed_recoveries.load(Ordering::Relaxed)
     }
 
     /// Probe whether the bridge is responding (bypasses the command lock so a
@@ -1761,8 +1780,16 @@ mod tests {
             text.contains("automatic restart failed"),
             "unexpected error: {text}"
         );
-        // a failed restart is not a recovery
+        // a failed restart is not a recovery, but it IS counted as a failed
+        // one so callers can stop paying for relaunches that keep failing
         assert_eq!(inner.recovered.load(Ordering::Relaxed), 0);
+        assert_eq!(inner.failed_recoveries.load(Ordering::Relaxed), 1);
+        // every further command against the dead bridge pays and counts again
+        inner
+            .send("list_programs", None)
+            .await
+            .expect_err("the bridge is still dead");
+        assert_eq!(inner.failed_recoveries.load(Ordering::Relaxed), 2);
     }
 
     /// The current-program tracker follows open/close/delete/info traffic.

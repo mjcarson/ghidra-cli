@@ -9,6 +9,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- `Ghidra::failed_recovery_count()` — counts auto-recovery restarts of a dead
+  bridge that themselves failed (the relaunch errored, so the bridge stayed
+  down). A non-zero count means the environment cannot bring a bridge back
+  (broken install, resource exhaustion, poisoned project); callers can use it
+  to stop paying the probe-and-relaunch cost on every subsequent command.
+  Successful restarts keep incrementing `recovery_count()` only.
 - Library auto-recovery: builder-connected `Ghidra` handles now transparently
   restart a crashed bridge JVM (default on; `GhidraBuilder::auto_recover(false)`
   opts out, and port-only `connect_to_port` handles never recover). On a

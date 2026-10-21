@@ -483,10 +483,17 @@ impl GhidraInner {
                 {
                     Ok(Ok(port)) => port,
                     // the restart failed: count it so callers can stop paying
-                    // for relaunch attempts that keep failing, then report it
-                    // chained to the fault
+                    // for relaunch attempts that keep failing -- except pure
+                    // startup-lock contention (another process is mid-launch
+                    // on this project), which heals by itself and must not
+                    // read as "the environment cannot bring a bridge back"
                     Ok(Err(restart_err)) => {
-                        self.failed_recoveries.fetch_add(1, Ordering::Relaxed);
+                        if restart_err
+                            .downcast_ref::<bridge::StartupLockContended>()
+                            .is_none()
+                        {
+                            self.failed_recoveries.fetch_add(1, Ordering::Relaxed);
+                        }
                         return Err(restart_err.context(format!(
                             "the bridge died during '{command}' ({err}) and the automatic \
                              restart failed"
@@ -1756,6 +1763,27 @@ mod tests {
         );
         // the new port was still adopted so a re-issue goes to the live bridge
         assert_eq!(inner.port(), new_port);
+    }
+
+    /// Startup-lock contention keeps its typed marker through context chains,
+    /// so the failed-recovery counter can exempt it.
+    #[test]
+    fn lock_contention_classifies_through_context() {
+        // the exact shape acquire_startup_lock surfaces, plus caller context
+        let contended =
+            anyhow::Error::new(bridge::StartupLockContended).context("while restarting");
+        assert!(
+            contended
+                .downcast_ref::<bridge::StartupLockContended>()
+                .is_some()
+        );
+        // a genuine relaunch failure carries no marker and must still count
+        let broken = anyhow::anyhow!("Ghidra install dir missing");
+        assert!(
+            broken
+                .downcast_ref::<bridge::StartupLockContended>()
+                .is_none()
+        );
     }
 
     /// A dead bridge whose restart fails surfaces the restart failure (with

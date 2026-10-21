@@ -14,7 +14,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   down). A non-zero count means the environment cannot bring a bridge back
   (broken install, resource exhaustion, poisoned project); callers can use it
   to stop paying the probe-and-relaunch cost on every subsequent command.
-  Successful restarts keep incrementing `recovery_count()` only.
+  Successful restarts keep incrementing `recovery_count()` only, and a
+  startup-lock timeout (another process mid-launch on the same project) is
+  classified as transient contention and counted by neither — it heals by
+  itself once the other launch finishes or dies.
 - Library auto-recovery: builder-connected `Ghidra` handles now transparently
   restart a crashed bridge JVM (default on; `GhidraBuilder::auto_recover(false)`
   opts out, and port-only `connect_to_port` handles never recover). On a

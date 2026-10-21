@@ -144,6 +144,29 @@ impl Drop for StartupLockGuard {
     }
 }
 
+/// Marker error for a startup-lock timeout: another process holds the lock,
+/// most likely mid-launch on the same project.
+///
+/// Downcastable through the anyhow chain so callers can tell this transient,
+/// self-healing contention apart from a genuinely failed relaunch (e.g. the
+/// auto-recovery failed-restart counter must not treat it as "the
+/// environment cannot bring a bridge back").
+#[derive(Debug)]
+pub(crate) struct StartupLockContended;
+
+impl std::fmt::Display for StartupLockContended {
+    /// Renders the same operator-facing message the bail used to carry.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "Timed out waiting for bridge startup lock (another process may be \
+             starting the bridge)"
+        )
+    }
+}
+
+impl std::error::Error for StartupLockContended {}
+
 /// Acquire a per-project startup lock so concurrent callers don't each spawn
 /// their own analyzeHeadless (which would cause "Unable to lock project!").
 ///
@@ -181,10 +204,9 @@ fn acquire_startup_lock(project_path: &Path) -> Result<StartupLockGuard> {
                     }
                 }
                 if std::time::Instant::now() > deadline {
-                    anyhow::bail!(
-                        "Timed out waiting for bridge startup lock \
-                         (another process may be starting the bridge)"
-                    );
+                    // surface the typed marker so recovery accounting can
+                    // classify this as contention, not a broken environment
+                    return Err(anyhow::Error::new(StartupLockContended));
                 }
                 debug!("Waiting for startup lock...");
                 std::thread::sleep(Duration::from_millis(200));

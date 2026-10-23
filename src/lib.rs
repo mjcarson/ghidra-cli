@@ -38,6 +38,7 @@ pub mod client;
 pub mod ghidra {
     pub mod bridge;
     pub mod java;
+    pub mod setup;
 }
 
 pub use client::stop_bridge_if_running;

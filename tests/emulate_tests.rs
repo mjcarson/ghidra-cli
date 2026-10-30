@@ -83,7 +83,13 @@ fn ensure_emulate_project() {
         );
         let analyze = run_cli_with_timeout(
             ghidra_bin,
-            &["analyze", "--project", TEST_PROJECT, "--program", TEST_PROGRAM],
+            &[
+                "analyze",
+                "--project",
+                TEST_PROJECT,
+                "--program",
+                TEST_PROGRAM,
+            ],
             Duration::from_secs(600),
         );
         assert!(
@@ -178,7 +184,10 @@ fn emulate_spin_exhausts_fuel() {
     let client = harness().client().expect("client");
 
     let result = client
-        .send_command("emulate", Some(json!({"entry": "spin_forever", "fuel": 50})))
+        .send_command(
+            "emulate",
+            Some(json!({"entry": "spin_forever", "fuel": 50})),
+        )
         .expect("emulate spin_forever");
 
     assert_eq!(

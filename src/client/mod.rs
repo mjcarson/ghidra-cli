@@ -1836,18 +1836,14 @@ mod tests {
         // the exact shape acquire_startup_lock surfaces, plus caller context
         let contended =
             anyhow::Error::new(bridge::StartupLockContended).context("while restarting");
-        assert!(
-            contended
-                .downcast_ref::<bridge::StartupLockContended>()
-                .is_some()
-        );
+        assert!(contended
+            .downcast_ref::<bridge::StartupLockContended>()
+            .is_some());
         // a genuine relaunch failure carries no marker and must still count
         let broken = anyhow::anyhow!("Ghidra install dir missing");
-        assert!(
-            broken
-                .downcast_ref::<bridge::StartupLockContended>()
-                .is_none()
-        );
+        assert!(broken
+            .downcast_ref::<bridge::StartupLockContended>()
+            .is_none());
     }
 
     /// A dead bridge whose restart fails surfaces the restart failure (with

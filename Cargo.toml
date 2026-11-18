@@ -84,11 +84,15 @@ dunce = "1.0" # Windows path handling
 # `default-features = false` drops reqwest's default `native-tls`/OpenSSL backend
 # (we use rustls via `rustls-tls`), which removes the openssl-sys C dependency —
 # keeping HTTPS working while allowing fully static musl builds for the Docker
-# integration test image.
+# integration test image. `rustls-tls-native-roots` adds the OS trust store to
+# the bundled webpki roots, so a TLS-intercepting proxy whose CA is installed
+# system-wide is trusted with strict verification; the bundled roots still
+# cover hosts with no system store (minimal containers).
 reqwest = { version = "0.11", default-features = false, features = [
     "json",
     "stream",
     "rustls-tls",
+    "rustls-tls-native-roots",
 ] }
 zip = "0.6"
 futures-util = "0.3"

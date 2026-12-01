@@ -2852,6 +2852,36 @@ public class GhidraCliBridge extends GhidraScript {
         return null;
     }
 
+    /**
+     * Remove a datatype using the installed Ghidra version's single-type API.
+     *
+     * @param manager the manager owning the datatype
+     * @param dataType the datatype to remove
+     * @return whether the datatype existed and was removed
+     * @throws Exception when API discovery or the removal fails
+     */
+    private boolean removeDataTypeCompat(DataTypeManager manager, DataType dataType) throws Exception {
+        // Ghidra 12.2 uses remove(DataType); earlier releases also require a monitor.
+        java.lang.reflect.Method remove;
+        Object[] arguments;
+        try {
+            remove = DataTypeManager.class.getMethod("remove", DataType.class);
+            arguments = new Object[] { dataType };
+        } catch (NoSuchMethodException e) {
+            remove = DataTypeManager.class.getMethod("remove", DataType.class, TaskMonitor.class);
+            arguments = new Object[] { dataType, new ConsoleTaskMonitor() };
+        }
+        // Keep the API's boolean result and original failure, rather than retrying a failed removal.
+        try {
+            return (Boolean) remove.invoke(manager, arguments);
+        } catch (java.lang.reflect.InvocationTargetException e) {
+            Throwable cause = e.getCause();
+            if (cause instanceof Exception) throw (Exception) cause;
+            if (cause instanceof Error) throw (Error) cause;
+            throw e;
+        }
+    }
+
     private JsonObject handleTypeDelete(JsonObject args) {
         if (currentProgram == null) return errorResult("No program loaded");
         String typeName = getArgString(args, "name");
@@ -2865,7 +2895,7 @@ public class GhidraCliBridge extends GhidraScript {
             DataTypeManager dtm = currentProgram.getDataTypeManager();
             int txId = currentProgram.startTransaction("Delete type");
             try {
-                boolean removed = dtm.remove(dataType, new ConsoleTaskMonitor());
+                boolean removed = removeDataTypeCompat(dtm, dataType);
                 currentProgram.endTransaction(txId, true);
                 if (!removed) {
                     return errorResult("Failed to remove type: " + typeName + " (may be in use or built-in)");

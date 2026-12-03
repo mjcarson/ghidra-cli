@@ -11,8 +11,10 @@ use anyhow::Result;
 use serde_json::json;
 use tracing::instrument;
 
-use super::{extract_list, extract_obj, GhidraInner};
-use crate::models::{Comment, CommentSet, ListOptions, MutationResult};
+use super::{extract_batch, extract_list, extract_obj, GhidraInner};
+use crate::models::{
+    BatchItemResult, Comment, CommentItem, CommentSet, ListOptions, MutationResult,
+};
 
 /// Comment operations, reached via `ghidra.comment`.
 #[derive(Clone)]
@@ -88,6 +90,26 @@ impl Comments {
             )
             .await?;
         extract_obj(value)
+    }
+
+    /// Set many comments in one bridge call, one transaction, and one save.
+    ///
+    /// Each item's address may be an address, `FUN_<hex>` locator, or name.
+    /// An item whose comment already reads the same text is `unchanged`; a
+    /// failed item reports why in its row and the rest still apply.
+    ///
+    /// # Arguments
+    ///
+    /// * `items` - The comments to set, in order
+    #[instrument(name = "Comments::set_batch", skip_all, fields(items = items.len()), err(Debug))]
+    pub async fn set_batch(&self, items: &[CommentItem]) -> Result<Vec<BatchItemResult>> {
+        // a large batch runs as a long op so it never hits the short read timeout
+        let value = self
+            .inner
+            .send_long("comment_set_batch", Some(json!({"items": items})))
+            .await?;
+        // one row per item, in request order
+        extract_batch(value, items.len())
     }
 
     /// Delete the comment at an address.

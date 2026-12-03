@@ -13,8 +13,11 @@ use anyhow::Result;
 use serde_json::{json, Value};
 use tracing::instrument;
 
-use super::{extract_list, extract_obj, GhidraInner};
-use crate::models::{DecompileResult, Function, Instruction, ListOptions, MutationResult, XRef};
+use super::{extract_batch, extract_list, extract_obj, GhidraInner};
+use crate::models::{
+    BatchItemResult, DecompileResult, Function, Instruction, ListOptions, MutationResult,
+    RenameItem, XRef,
+};
 
 /// Function operations, reached via `ghidra.function`.
 #[derive(Clone)]
@@ -176,6 +179,28 @@ impl Functions {
             )
             .await?;
         extract_obj(value)
+    }
+
+    /// Rename many functions in one bridge call, one transaction, and one save.
+    ///
+    /// Each item's `old_name` (an address, `FUN_<hex>` locator, or name) must
+    /// resolve to a function's entry point. Items apply in order, so a later
+    /// item sees an earlier item's rename. A failed item reports why in its
+    /// row and the rest still apply; only a refused request (no program, too
+    /// many items) fails the whole call.
+    ///
+    /// # Arguments
+    ///
+    /// * `items` - The renames to make, in order
+    #[instrument(name = "Functions::rename_batch", skip_all, fields(items = items.len()), err(Debug))]
+    pub async fn rename_batch(&self, items: &[RenameItem]) -> Result<Vec<BatchItemResult>> {
+        // a large batch runs as a long op so it never hits the short read timeout
+        let value = self
+            .inner
+            .send_long("rename_function_batch", Some(json!({"items": items})))
+            .await?;
+        // one row per item, in request order
+        extract_batch(value, items.len())
     }
 
     /// Create a function at the given address.

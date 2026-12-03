@@ -44,13 +44,13 @@ groups. Each is a field on `Ghidra`:
 
 | Field | Type | Covers |
 |-------|------|--------|
-| `function` | `Functions` | list, get, decompile, disasm, calls, xrefs, rename, create, delete, set-signature/return-type/calling-convention/var-type |
+| `function` | `Functions` | list, get, decompile, disasm, calls, xrefs, rename, rename_batch, create, delete, set-signature/return-type/calling-convention/var-type |
 | `string` | `Strings` | list, refs |
-| `symbol` | `Symbols` | list, get, create, delete, rename |
+| `symbol` | `Symbols` | list, get, create, delete, rename, rename_batch |
 | `memory` | `Memory` | map, read, write, search |
 | `xref` | `XRefs` | to, from, list |
 | `types` | `Types` | list, get, create, apply, … |
-| `comment` | `Comments` | list, get, set, delete |
+| `comment` | `Comments` | list, get, set, set_batch, delete |
 | `find` | `Find` | string, bytes, function, calls |
 | `graph` | `Graph` | calls, callers, callees, export |
 | `diff` | `Diff` | programs, functions |
@@ -67,6 +67,50 @@ let src = ghidra.function.decompile("main", true, true).await?;
 ghidra.function.rename("FUN_00401000", "parse_header").await?;
 ghidra.function.set_var_type("main", "local_8", "char *").await?;
 ```
+
+## Batch mutations
+
+`function.rename_batch`, `symbol.rename_batch`, and `comment.set_batch` apply a
+whole list of items in one bridge call, inside one transaction, with one
+auto-save, so thousands of renames don't pay a save each:
+
+```rust
+use ghidra_cli::models::{BatchStatus, RenameItem};
+
+let rows = ghidra
+    .function
+    .rename_batch(&[
+        RenameItem::new("0x401000", "parse_header"),
+        RenameItem::new("0x401200", "read_record"),
+    ])
+    .await?;
+for row in &rows {
+    if row.status == BatchStatus::Failed {
+        eprintln!("item {}: {:?}", row.index, row.error);
+    }
+}
+```
+
+- Items apply in order, so a later item sees an earlier item's rename.
+- Each item answers one `BatchItemResult` row, in request order. Its status is
+  `renamed` or `set`, `unchanged` (already in place), or `failed`, with `error`
+  saying why. A failed item doesn't stop the rest. The call itself fails only
+  when the request is refused, for example with no program open or more than
+  100,000 items.
+- A batch rename's `old_name` must resolve to a function's entry point, by
+  address or by name (a name that also reads as hex, such as `fade`, still
+  finds its function). An address inside a function body fails, rather than
+  renaming the function around it. A new name that another function in the
+  same namespace (or, for symbols, another symbol) holds fails the item. Characters Ghidra refuses in a symbol name
+  (whitespace, such as the spaces in Go generic instantiations) become
+  underscores, as Ghidra's own analyzers name such symbols, and the row's
+  `name` reports the name stored.
+- A symbol item renames every symbol named `old_name`, or the primary symbol
+  at an address no symbol is named after. A comment item's address may be an
+  address, a `FUN_<hex>` locator, or a name. Its text already being there
+  answers `unchanged`.
+- The batch commands run as long ops, and they are not blind-retried after a
+  bridge restart.
 
 ## Program switching and escape hatch
 
@@ -97,7 +141,7 @@ read timeout or a bridge-reported error), the handle:
 3. Retries the command **once**, and only if it is on an explicit allowlist of
    retry-safe commands: read-only queries plus idempotent mutations (renames,
    comments, set-signature/type, `open_program`, `program_save`). Everything
-   else — `import`, `analyze`, `script_*`, `batch`, `patch_*`, creates and
+   else — `import`, `analyze`, `script_*`, `batch` and the batch mutations, `patch_*`, creates and
    deletes — is **not** blind-retried: after the restart the call fails with a
    downcastable `BridgeIpcError::BridgeRestarted` telling the caller to
    re-issue the operation. At most one restart is attempted per command.

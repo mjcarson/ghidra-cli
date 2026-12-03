@@ -11,8 +11,10 @@ use anyhow::{anyhow, Result};
 use serde_json::json;
 use tracing::instrument;
 
-use super::{extract_list, extract_obj, GhidraInner};
-use crate::models::{Export, Import, ListOptions, MutationResult, Symbol};
+use super::{extract_batch, extract_list, extract_obj, GhidraInner};
+use crate::models::{
+    BatchItemResult, Export, Import, ListOptions, MutationResult, RenameItem, Symbol,
+};
 
 /// Symbol operations, reached via `ghidra.symbol`.
 #[derive(Clone)]
@@ -138,6 +140,27 @@ impl Symbols {
             )
             .await?;
         extract_obj(value)
+    }
+
+    /// Rename many symbols in one bridge call, one transaction, and one save.
+    ///
+    /// Like [`Symbols::rename`], each item renames every symbol named its
+    /// `old_name`; an address no symbol is named after targets the primary
+    /// symbol there. Items apply in order, a failed item reports why in its
+    /// row, and the rest still apply.
+    ///
+    /// # Arguments
+    ///
+    /// * `items` - The renames to make, in order
+    #[instrument(name = "Symbols::rename_batch", skip_all, fields(items = items.len()), err(Debug))]
+    pub async fn rename_batch(&self, items: &[RenameItem]) -> Result<Vec<BatchItemResult>> {
+        // a large batch runs as a long op so it never hits the short read timeout
+        let value = self
+            .inner
+            .send_long("symbol_rename_batch", Some(json!({"items": items})))
+            .await?;
+        // one row per item, in request order
+        extract_batch(value, items.len())
     }
 }
 

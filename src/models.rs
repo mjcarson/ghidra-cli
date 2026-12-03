@@ -625,6 +625,79 @@ pub struct MutationResult {
     pub address: Option<String>,
 }
 
+/// One rename in a batch rename request (`rename_batch` on functions or symbols).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RenameItem {
+    /// The current name, address, or `FUN_<hex>`-style locator of what to rename.
+    pub old_name: String,
+    /// The name to give it.
+    pub new_name: String,
+}
+
+impl RenameItem {
+    /// Build one rename item.
+    ///
+    /// # Arguments
+    ///
+    /// * `old_name` - The current name, address, or locator of what to rename
+    /// * `new_name` - The name to give it
+    pub fn new(old_name: impl Into<String>, new_name: impl Into<String>) -> Self {
+        // both names are owned strings on the wire
+        Self {
+            old_name: old_name.into(),
+            new_name: new_name.into(),
+        }
+    }
+}
+
+/// One comment in a batch comment request (`ghidra.comment.set_batch`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CommentItem {
+    /// The address, `FUN_<hex>` locator, or name to comment at.
+    pub address: String,
+    /// The comment text.
+    pub text: String,
+    /// The comment kind (`EOL`, `PRE`, `POST`, `PLATE`, `REPEATABLE`); `EOL` when `None`.
+    #[serde(rename = "type", default, skip_serializing_if = "Option::is_none")]
+    pub comment_type: Option<String>,
+}
+
+/// What one item of a batch mutation did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BatchStatus {
+    /// The item was renamed.
+    Renamed,
+    /// The item's comment was set.
+    Set,
+    /// The item was already in place, so nothing changed.
+    Unchanged,
+    /// The item could not be applied; its `error` says why.
+    Failed,
+}
+
+/// The result of one item of a batch mutation, in request order.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BatchItemResult {
+    /// The item's position in the request.
+    pub index: usize,
+    /// What happened to it.
+    pub status: BatchStatus,
+    /// The address it resolved to, when it resolved.
+    #[serde(default)]
+    pub address: Option<String>,
+    /// The name a rename applied, when it differs from the one requested.
+    ///
+    /// Characters Ghidra refuses in a symbol name (whitespace, such as the
+    /// spaces in Go generic instantiations) are replaced by underscores, as
+    /// Ghidra's own analyzers name such symbols.
+    #[serde(default)]
+    pub name: Option<String>,
+    /// Why it failed, for a failed item.
+    #[serde(default)]
+    pub error: Option<String>,
+}
+
 /// A request for the bridge's budgeted p-code `emulate` command.
 ///
 /// Every budget is clamped server-side (fuel to 200k instructions, timeout to

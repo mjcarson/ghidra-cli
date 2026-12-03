@@ -254,7 +254,8 @@ public class GhidraCliBridge extends GhidraScript {
         "patch_bytes", "patch_nop",
         "write_memory",
         "script_run", "script_java", "script_python",
-        "batch"
+        "batch",
+        "rename_function_batch", "symbol_rename_batch", "comment_set_batch"
     ));
 
     /**
@@ -399,6 +400,9 @@ public class GhidraCliBridge extends GhidraScript {
             case "script_list":     return handleScriptList();
             // Batch
             case "batch":           return handleBatch(args);
+            case "rename_function_batch": return handleRenameFunctionBatch(args);
+            case "symbol_rename_batch":   return handleSymbolRenameBatch(args);
+            case "comment_set_batch":     return handleCommentSetBatch(args);
             // Bridge info
             case "bridge_info":     return handleBridgeInfo();
             // Memory read/write/search
@@ -4814,6 +4818,307 @@ public class GhidraCliBridge extends GhidraScript {
     private JsonObject handleBatch(JsonObject args) {
         // Batch operations are handled by the Rust side, not the bridge directly
         return errorResult("Batch operations are handled by the CLI, not via bridge script");
+    }
+
+    // --- Batch Mutation Handlers ---
+
+    /** The most items one batch mutation command accepts. */
+    private static final int MAX_BATCH_ITEMS = 100000;
+
+    /**
+     * Read the {@code items} array of a batch mutation request.
+     *
+     * @throws IllegalArgumentException when it is missing, not an array, or
+     *         longer than {@link #MAX_BATCH_ITEMS}
+     */
+    private JsonArray batchItems(JsonObject args) {
+        // the items must be present and an array
+        if (args == null || !args.has("items") || !args.get("items").isJsonArray()) {
+            throw new IllegalArgumentException("items (an array) required");
+        }
+        JsonArray items = args.getAsJsonArray("items");
+        // a bounded batch keeps one transaction and one reply a sane size
+        if (items.size() > MAX_BATCH_ITEMS) {
+            throw new IllegalArgumentException("a batch takes at most " + MAX_BATCH_ITEMS
+                + " items, not " + items.size());
+        }
+        return items;
+    }
+
+    /** Read one string field of a batch item, or null when it is absent. */
+    private String batchItemString(JsonElement item, String key) {
+        // only object items carry fields
+        if (item == null || !item.isJsonObject()) return null;
+        return getArgString(item.getAsJsonObject(), key);
+    }
+
+    /** Build the result row of one batch item. */
+    private JsonObject batchItemResult(int index, String status, String address, String error) {
+        // every row names its item and what happened to it
+        JsonObject row = new JsonObject();
+        row.addProperty("index", index);
+        row.addProperty("status", status);
+        if (address != null) row.addProperty("address", address);
+        if (error != null) row.addProperty("error", error);
+        return row;
+    }
+
+    /**
+     * Build the result row of a batch rename, noting the applied name when it
+     * differs from the requested one.
+     */
+    private JsonObject batchRenameResult(int index, String status, String address,
+            String requested, String applied) {
+        // a name with characters Ghidra refuses was applied in its replaced form
+        JsonObject row = batchItemResult(index, status, address, null);
+        if (!applied.equals(requested)) row.addProperty("name", applied);
+        return row;
+    }
+
+    /** Applies one item of a batch mutation and returns its result row. */
+    private interface BatchItemHandler {
+        JsonObject apply(int index, JsonElement item);
+    }
+
+    /**
+     * Apply one batch's items inside a single transaction and gather their rows.
+     *
+     * Each item is applied in order, so a later item sees an earlier item's
+     * change. An item that fails reports why and leaves the rest of the batch
+     * applying; the transaction commits whatever the items changed. The
+     * dispatcher's auto-save then saves the program once for the whole batch.
+     */
+    private JsonObject applyBatch(String label, JsonArray items, BatchItemHandler handler) {
+        JsonArray results = new JsonArray();
+        int txId = currentProgram.startTransaction(label);
+        boolean commit = false;
+        try {
+            // each handler catches its own item's failures
+            for (int i = 0; i < items.size(); i++) {
+                results.add(handler.apply(i, items.get(i)));
+            }
+            commit = true;
+        } finally {
+            currentProgram.endTransaction(txId, commit);
+        }
+        JsonObject result = new JsonObject();
+        result.add("results", results);
+        return result;
+    }
+
+    /**
+     * The function whose entry point a symbol named {@code name} marks, or
+     * null when no function is named that.
+     *
+     * Looks names up through the symbol table's name index rather than
+     * scanning every function.
+     */
+    private Function batchFunctionNamed(FunctionManager fm, SymbolTable symbolTable, String name) {
+        // the first function symbol carrying the name
+        SymbolIterator named = symbolTable.getSymbols(name);
+        while (named.hasNext()) {
+            Symbol symbol = named.next();
+            if (symbol.getSymbolType() == SymbolType.FUNCTION) {
+                Function func = fm.getFunctionAt(symbol.getAddress());
+                if (func != null) return func;
+            }
+        }
+        return null;
+    }
+
+    /**
+     * Rename many functions in one call.
+     *
+     * Each item is {@code {old_name, new_name}}. {@code old_name} is an
+     * address, {@code FUN_<hex>} locator, or name, and must resolve to a
+     * function's entry point: an address inside a function body fails rather
+     * than renaming the function around it, and a name that also reads as hex
+     * still finds the function it names. An item whose function already
+     * has the new name is {@code unchanged}; one whose new name another
+     * function in its namespace holds fails. A new name with characters Ghidra refuses (such
+     * as the spaces in Go generic instantiations) is applied with each one
+     * replaced by an underscore, as Ghidra's own analyzers name them, and the
+     * row reports the applied name.
+     */
+    private JsonObject handleRenameFunctionBatch(JsonObject args) {
+        if (currentProgram == null) return errorResult("No program loaded");
+        JsonArray items;
+        try {
+            items = batchItems(args);
+        } catch (IllegalArgumentException e) {
+            return errorResult(e.getMessage());
+        }
+        FunctionManager fm = currentProgram.getFunctionManager();
+        SymbolTable symbolTable = currentProgram.getSymbolTable();
+        return applyBatch("Batch rename functions", items, (index, item) -> {
+            try {
+                String oldTarget = batchItemString(item, "old_name");
+                String newName = batchItemString(item, "new_name");
+                if (oldTarget == null || newName == null || oldTarget.isEmpty() || newName.isEmpty()) {
+                    return batchItemResult(index, "failed", null, "old_name and new_name required");
+                }
+                // the target must name a function's entry point, by address or by name
+                Address addr = resolveAddress(oldTarget);
+                Function func = addr == null ? null : fm.getFunctionAt(addr);
+                // a name that also reads as hex (such as "fade") still finds its function
+                if (func == null) {
+                    func = batchFunctionNamed(fm, symbolTable, oldTarget);
+                }
+                if (func == null && addr == null) {
+                    return batchItemResult(index, "failed", null,
+                        "no function is named '" + oldTarget + "'");
+                }
+                if (func == null) {
+                    Function around = fm.getFunctionContaining(addr);
+                    String reason = around == null
+                        ? "no function starts at " + addr
+                        : "no function starts at " + addr + "; it is inside " + around.getName()
+                            + " (at " + around.getEntryPoint() + ")";
+                    return batchItemResult(index, "failed", addr.toString(), reason);
+                }
+                String address = func.getEntryPoint().toString();
+                // characters Ghidra refuses become underscores, as its analyzers name them
+                String applied = SymbolUtilities.replaceInvalidChars(newName, true);
+                // a function already carrying the new name needs nothing
+                if (func.getName().equals(applied)) {
+                    return batchRenameResult(index, "unchanged", address, newName, applied);
+                }
+                // a new name another function in the same namespace holds is refused
+                for (Symbol other : symbolTable.getSymbols(applied, func.getParentNamespace())) {
+                    if (other.getSymbolType() == SymbolType.FUNCTION
+                            && !other.getAddress().equals(func.getEntryPoint())) {
+                        return batchItemResult(index, "failed", address, "'" + applied
+                            + "' already names a different function (at " + other.getAddress()
+                            + ") than '" + oldTarget + "' (at " + address + ")");
+                    }
+                }
+                func.setName(applied, SourceType.USER_DEFINED);
+                return batchRenameResult(index, "renamed", address, newName, applied);
+            } catch (Exception e) {
+                return batchItemResult(index, "failed", null, "Failed to rename function: " + e.getMessage());
+            }
+        });
+    }
+
+    /**
+     * Rename many symbols in one call.
+     *
+     * Each item is {@code {old_name, new_name}}. Like {@code symbol_rename},
+     * every symbol named {@code old_name} is renamed; an address (or
+     * {@code FUN_<hex>}-style locator) that no symbol is named after targets
+     * the primary symbol there. An item whose symbols already have the new
+     * name is {@code unchanged}; one whose new name another symbol holds fails.
+     * Characters Ghidra refuses in the new name become underscores, and the
+     * row reports the applied name.
+     */
+    private JsonObject handleSymbolRenameBatch(JsonObject args) {
+        if (currentProgram == null) return errorResult("No program loaded");
+        JsonArray items;
+        try {
+            items = batchItems(args);
+        } catch (IllegalArgumentException e) {
+            return errorResult(e.getMessage());
+        }
+        SymbolTable symbolTable = currentProgram.getSymbolTable();
+        return applyBatch("Batch rename symbols", items, (index, item) -> {
+            try {
+                String oldName = batchItemString(item, "old_name");
+                String newName = batchItemString(item, "new_name");
+                if (oldName == null || newName == null || oldName.isEmpty() || newName.isEmpty()) {
+                    return batchItemResult(index, "failed", null, "old_name and new_name required");
+                }
+                // the symbols named old_name, else the primary symbol at its address
+                List<Symbol> targets = new ArrayList<>();
+                SymbolIterator named = symbolTable.getSymbols(oldName);
+                while (named.hasNext()) {
+                    targets.add(named.next());
+                }
+                if (targets.isEmpty()) {
+                    Address addr = resolveAddress(oldName);
+                    Symbol primary = addr == null ? null : symbolTable.getPrimarySymbol(addr);
+                    if (primary != null) targets.add(primary);
+                }
+                if (targets.isEmpty()) {
+                    return batchItemResult(index, "failed", null, "no symbol is named '" + oldName + "'");
+                }
+                String address = targets.get(0).getAddress().toString();
+                // characters Ghidra refuses become underscores, as its analyzers name them
+                String applied = SymbolUtilities.replaceInvalidChars(newName, true);
+                // symbols already carrying the new name need nothing
+                boolean inPlace = true;
+                for (Symbol s : targets) {
+                    inPlace &= s.getName().equals(applied);
+                }
+                if (inPlace) {
+                    return batchRenameResult(index, "unchanged", address, newName, applied);
+                }
+                // a new name another symbol holds is refused
+                SymbolIterator holders = symbolTable.getSymbols(applied);
+                while (holders.hasNext()) {
+                    Symbol other = holders.next();
+                    if (!targets.contains(other)) {
+                        return batchItemResult(index, "failed", address, "'" + applied
+                            + "' already names a different symbol (at " + other.getAddress()
+                            + ") than '" + oldName + "' (at " + address + ")");
+                    }
+                }
+                for (Symbol s : targets) {
+                    s.setName(applied, SourceType.USER_DEFINED);
+                }
+                return batchRenameResult(index, "renamed", address, newName, applied);
+            } catch (Exception e) {
+                return batchItemResult(index, "failed", null, "Failed to rename symbol: " + e.getMessage());
+            }
+        });
+    }
+
+    /**
+     * Set many comments in one call.
+     *
+     * Each item is {@code {address, text, type?}} with {@code type} one of
+     * EOL (the default), PRE, POST, PLATE, or REPEATABLE. The address may be
+     * an address, {@code FUN_<hex>} locator, or name. An item whose comment
+     * already reads the same text is {@code unchanged}.
+     */
+    private JsonObject handleCommentSetBatch(JsonObject args) {
+        if (currentProgram == null) return errorResult("No program loaded");
+        JsonArray items;
+        try {
+            items = batchItems(args);
+        } catch (IllegalArgumentException e) {
+            return errorResult(e.getMessage());
+        }
+        Listing listing = currentProgram.getListing();
+        Set<String> validTypes = new HashSet<>(Arrays.asList("EOL", "PRE", "POST", "PLATE", "REPEATABLE"));
+        return applyBatch("Batch set comments", items, (index, item) -> {
+            try {
+                String addressStr = batchItemString(item, "address");
+                String text = batchItemString(item, "text");
+                String typeStr = batchItemString(item, "type");
+                if (typeStr == null) typeStr = batchItemString(item, "comment_type");
+                if (typeStr == null) typeStr = "EOL";
+                if (addressStr == null || addressStr.isEmpty() || text == null) {
+                    return batchItemResult(index, "failed", null, "address and text required");
+                }
+                if (!validTypes.contains(typeStr.toUpperCase())) {
+                    return batchItemResult(index, "failed", null, "Invalid comment type: " + typeStr
+                        + ". Must be one of: EOL, PRE, POST, PLATE, REPEATABLE");
+                }
+                Address addr = resolveAddress(addressStr);
+                if (addr == null) {
+                    return batchItemResult(index, "failed", null, "Invalid address: " + addressStr);
+                }
+                int commentType = resolveCommentType(typeStr);
+                // a comment already reading the same text needs nothing
+                if (text.equals(listing.getComment(commentType, addr))) {
+                    return batchItemResult(index, "unchanged", addr.toString(), null);
+                }
+                listing.setComment(addr, commentType, text);
+                return batchItemResult(index, "set", addr.toString(), null);
+            } catch (Exception e) {
+                return batchItemResult(index, "failed", null, "Failed to set comment: " + e.getMessage());
+            }
+        });
     }
 
     // --- Memory Read Handler ---

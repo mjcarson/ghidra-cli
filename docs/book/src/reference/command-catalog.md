@@ -1,7 +1,7 @@
 # Bridge Command Catalog
 
 This is the authoritative list of commands the Java bridge
-(`GhidraCliBridge.java`) implements — roughly **85** handlers. Each maps a wire
+(`GhidraCliBridge.java`) implements — roughly **88** handlers. Each maps a wire
 `command` name to Ghidra API calls. The CLI and the async facade are thin
 wrappers over these.
 
@@ -38,6 +38,7 @@ wrappers over these.
 | `create_function` | Create a function. |
 | `delete_function` | Delete a function. |
 | `rename_function` | Rename a function. |
+| `rename_function_batch` | Rename many functions in one call, one transaction, and one save; one result row per item. |
 | `function_set_signature` | Set full signature. |
 | `function_set_return_type` | Set return type. |
 | `function_set_calling_convention` | Set calling convention. |
@@ -62,6 +63,7 @@ wrappers over these.
 | `symbol_create` | Create symbol. |
 | `symbol_delete` | Delete symbol. |
 | `symbol_rename` | Rename symbol. |
+| `symbol_rename_batch` | Rename many symbols in one call, one transaction, and one save; one result row per item. |
 
 ## Cross-references & graphs
 
@@ -113,6 +115,7 @@ wrappers over these.
 | `comment_list` | List comments. |
 | `comment_get` | Get a comment. |
 | `comment_set` | Set a comment. |
+| `comment_set_batch` | Set many comments in one call, one transaction, and one save; one result row per item. |
 | `comment_delete` | Delete a comment. |
 
 ## Search, patch, diff

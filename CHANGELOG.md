@@ -9,6 +9,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- `Functions::rename_batch`, `Symbols::rename_batch`, `Comments::set_batch` —
+  apply a whole list of renames or comments in one bridge call
+  (`rename_function_batch`, `symbol_rename_batch`, `comment_set_batch`), inside
+  one transaction and with one auto-save, so thousands of edits no longer pay
+  a program save each. Every item answers a `BatchItemResult` row in request
+  order (`renamed`/`set`, `unchanged`, or `failed` with its error), and a
+  failed item doesn't stop the rest. Batch renames require the old name to
+  resolve to a function's entry point (an address inside a body fails), and a
+  new name another entity holds fails the item. Characters Ghidra refuses in a
+  new name (whitespace) become underscores, as Ghidra's analyzers name such
+  symbols, and the row's `name` reports the stored name. The commands are long
+  ops and are not retried blind after a bridge restart.
 - `Ghidra::failed_recovery_count()` — counts auto-recovery restarts of a dead
   bridge that themselves failed (the relaunch errored, so the bridge stayed
   down). A non-zero count means the environment cannot bring a bridge back

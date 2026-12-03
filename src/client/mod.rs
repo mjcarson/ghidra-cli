@@ -133,6 +133,9 @@ enum OpClass {
 /// after a successful restart instead of being retried:
 /// - `import`, `analyze`, `script_run`/`script_java`/`script_python`, `batch`:
 ///   long, expensive, or arbitrary-side-effect operations.
+/// - `rename_function_batch`, `symbol_rename_batch`, `comment_set_batch`: a
+///   resent batch would report the items the first attempt already applied
+///   as `unchanged`, so the caller re-issues it knowingly.
 /// - `patch_bytes`/`patch_nop`/`patch_export`, `write_memory`: byte-level
 ///   writes the caller must consciously re-issue.
 /// - creates/deletes (`create_function`, `symbol_create`, `type_create*`,
@@ -1395,6 +1398,43 @@ pub(crate) fn extract_list<T: DeserializeOwned>(value: Value, key: &str) -> Resu
     Ok(out)
 }
 
+/// Decode a batch mutation's per-item results and check they cover the request.
+///
+/// The bridge answers one row per item, in request order; a reply with a
+/// different count or order is refused rather than misattributed.
+///
+/// # Arguments
+///
+/// * `value` - The bridge `data` payload (`{results: [...]}`)
+/// * `expected` - How many items the request sent
+pub(crate) fn extract_batch(
+    value: Value,
+    expected: usize,
+) -> Result<Vec<crate::models::BatchItemResult>> {
+    // decode the rows under the results envelope
+    let results: Vec<crate::models::BatchItemResult> = extract_list(value, "results")?;
+    // every item must have exactly one row, in order
+    if results.len() != expected {
+        anyhow::bail!(
+            "batch reply has {} results for {} items",
+            results.len(),
+            expected
+        );
+    }
+    if let Some((position, row)) = results
+        .iter()
+        .enumerate()
+        .find(|(position, row)| row.index != *position)
+    {
+        anyhow::bail!(
+            "batch reply row {} is for item {}, out of order",
+            position,
+            row.index
+        );
+    }
+    Ok(results)
+}
+
 // --- Config/project resolution (mirrors the CLI's helpers) ---
 
 /// Load config, applying an optional projects-dir override onto the config.
@@ -1656,6 +1696,40 @@ mod tests {
         assert!(retry_safe("open_program"));
     }
 
+    /// A batch reply decodes one row per item and refuses short or reordered replies.
+    #[test]
+    fn extract_batch_checks_rows_cover_the_request() {
+        use crate::models::BatchStatus;
+        // a full, ordered reply decodes every row
+        let reply = serde_json::json!({"results": [
+            {"index": 0, "status": "renamed", "address": "00401000"},
+            {"index": 1, "status": "unchanged", "address": "00401010"},
+            {"index": 2, "status": "failed", "error": "no function starts at 00401020"}
+        ]});
+        let rows = extract_batch(reply, 3).expect("full reply");
+        assert_eq!(rows[0].status, BatchStatus::Renamed);
+        assert_eq!(rows[1].status, BatchStatus::Unchanged);
+        assert_eq!(rows[2].status, BatchStatus::Failed);
+        assert_eq!(rows[2].address, None);
+        assert!(rows[2]
+            .error
+            .as_deref()
+            .unwrap_or("")
+            .contains("no function"));
+        // a reply missing a row is refused
+        let short = serde_json::json!({"results": [{"index": 0, "status": "set"}]});
+        assert!(extract_batch(short, 2).is_err());
+        // a reply out of order is refused
+        let swapped = serde_json::json!({"results": [
+            {"index": 1, "status": "set"},
+            {"index": 0, "status": "set"}
+        ]});
+        assert!(extract_batch(swapped, 2).is_err());
+        // an unknown status is refused
+        let odd = serde_json::json!({"results": [{"index": 0, "status": "maybe"}]});
+        assert!(extract_batch(odd, 1).is_err());
+    }
+
     /// The allowlist excludes everything expensive or non-idempotent.
     #[test]
     fn retry_safe_excludes_unsafe_commands() {
@@ -1666,6 +1740,9 @@ mod tests {
         assert!(!retry_safe("script_java"));
         assert!(!retry_safe("script_python"));
         assert!(!retry_safe("batch"));
+        assert!(!retry_safe("rename_function_batch"));
+        assert!(!retry_safe("symbol_rename_batch"));
+        assert!(!retry_safe("comment_set_batch"));
         // byte-level writes
         assert!(!retry_safe("patch_bytes"));
         assert!(!retry_safe("patch_nop"));

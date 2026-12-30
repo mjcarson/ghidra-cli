@@ -14,6 +14,7 @@ use anyhow::{Context, Result};
 use tracing::{debug, info, warn};
 
 use crate::ipc::client::BridgeClient;
+use crate::models::ImportOptions;
 
 /// How to start the bridge - import a new binary or open an existing program.
 pub enum BridgeStartMode {
@@ -401,10 +402,43 @@ impl ImportScan {
 /// imports, saves, commits the project, and exits on its own. The persistent
 /// bridge can then open the already-committed program in `-process` mode, where
 /// saves are durable and no teardown commit is required.
+///
+/// # Arguments
+///
+/// * `project_path` - The `<parent>/<name>` project path
+/// * `binary_path` - The binary to import
+/// * `ghidra_install_dir` - The Ghidra install to run
 pub fn import_oneshot(
     project_path: &Path,
     binary_path: &Path,
     ghidra_install_dir: &Path,
+) -> Result<String> {
+    // a best-guess import is a one-shot import with default options
+    import_oneshot_with(
+        project_path,
+        binary_path,
+        ghidra_install_dir,
+        &ImportOptions::default(),
+    )
+}
+
+/// Import a binary into the project with a one-shot `analyzeHeadless -import`
+/// run using a chosen loader, language and base address, then return the
+/// imported program's name.
+///
+/// Default options give the same best-guess import as [`import_oneshot`].
+///
+/// # Arguments
+///
+/// * `project_path` - The `<parent>/<name>` project path
+/// * `binary_path` - The binary to import
+/// * `ghidra_install_dir` - The Ghidra install to run
+/// * `options` - The loader, language and base address to import with
+pub fn import_oneshot_with(
+    project_path: &Path,
+    binary_path: &Path,
+    ghidra_install_dir: &Path,
+    options: &ImportOptions,
 ) -> Result<String> {
     info!("Importing binary into new project (one-shot)...");
 
@@ -429,7 +463,8 @@ pub fn import_oneshot(
         .arg("-import")
         .arg(binary_path)
         .arg("-noanalysis")
-        .arg("-overwrite");
+        .arg("-overwrite")
+        .args(options.headless_args());
 
     apply_java_home(&mut cmd, ghidra_install_dir);
 

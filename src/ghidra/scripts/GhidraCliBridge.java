@@ -20,6 +20,7 @@ import ghidra.program.model.pcode.HighSymbol;
 import ghidra.program.model.pcode.LocalSymbolMap;
 import ghidra.program.model.pcode.HighFunctionDBUtil;
 import ghidra.app.util.importer.AutoImporter;
+import ghidra.app.util.importer.ProgramLoader;
 import ghidra.app.util.importer.MessageLog;
 import ghidra.framework.model.DomainFile;
 import ghidra.framework.model.DomainFolder;
@@ -898,6 +899,19 @@ public class GhidraCliBridge extends GhidraScript {
 
             int txId = currentProgram.startTransaction("Create function");
             try {
+                // Code no analysis reached (a thread start, a dispatch target,
+                // a raw stage's entry) has no instructions, and CreateFunctionCmd
+                // can't build a body from undefined bytes. Disassemble them
+                // first, following flow; defined data is left alone.
+                Listing listing = currentProgram.getListing();
+                boolean disassembled = false;
+                if (listing.getInstructionAt(addr) == null
+                        && listing.getDefinedDataContaining(addr) == null) {
+                    ghidra.app.cmd.disassemble.DisassembleCommand dis =
+                        new ghidra.app.cmd.disassemble.DisassembleCommand(addr, null, true);
+                    dis.applyTo(currentProgram, monitor);
+                    disassembled = listing.getInstructionAt(addr) != null;
+                }
                 CreateFunctionCmd cmd = new CreateFunctionCmd(functionName, addr, null, SourceType.USER_DEFINED);
                 boolean ok = cmd.applyTo(currentProgram, monitor);
                 Function created = currentProgram.getListing().getFunctionAt(addr);
@@ -912,6 +926,7 @@ public class GhidraCliBridge extends GhidraScript {
                 result.addProperty("status", "created");
                 result.addProperty("name", created.getName());
                 result.addProperty("address", created.getEntryPoint().toString());
+                result.addProperty("disassembled", disassembled);
                 return result;
             } catch (Exception e) {
                 currentProgram.endTransaction(txId, false);
@@ -1628,10 +1643,40 @@ public class GhidraCliBridge extends GhidraScript {
             MessageLog log = new MessageLog();
             Object consumer = project;
 
-            // Ghidra 12+ API: importByUsingBestGuess(File, Project, String, Object, MessageLog, TaskMonitor)
-            Object loadResults = AutoImporter.importByUsingBestGuess(
-                binaryFile, project, "/", consumer, log, mon
-            );
+            // An explicit loader, language, compiler spec or base address
+            // replaces the best guess. Headerless code (shellcode, memory
+            // dumps) has no header for the best guess to read, so callers
+            // import it with BinaryLoader at a chosen language and base.
+            String loaderName = getArgString(args, "loader");
+            String languageId = getArgString(args, "language");
+            String compilerId = getArgString(args, "compiler");
+            String baseAddr = getArgString(args, "base");
+            boolean explicitLoad = notEmpty(loaderName) || notEmpty(languageId)
+                || notEmpty(compilerId) || notEmpty(baseAddr);
+
+            Object loadResults;
+            if (explicitLoad) {
+                // Ghidra 12.x ProgramLoader builder: the loader by class name,
+                // the language/compiler-spec pair, and the base address as the
+                // loader's -loader-baseAddr option. load() releases through
+                // close(), so the results are closed below rather than released.
+                ProgramLoader.Builder builder = ProgramLoader.builder()
+                    .source(binaryFile)
+                    .project(project)
+                    .projectFolderPath("/")
+                    .log(log)
+                    .monitor(mon);
+                if (notEmpty(loaderName)) builder.loaders(loaderName);
+                if (notEmpty(languageId)) builder.language(languageId);
+                if (notEmpty(compilerId)) builder.compiler(compilerId);
+                if (notEmpty(baseAddr)) builder.addLoaderArg("-loader-baseAddr", baseAddr);
+                loadResults = builder.load();
+            } else {
+                // Ghidra 12+ API: importByUsingBestGuess(File, Project, String, Object, MessageLog, TaskMonitor)
+                loadResults = AutoImporter.importByUsingBestGuess(
+                    binaryFile, project, "/", consumer, log, mon
+                );
+            }
 
             if (loadResults == null) {
                 return errorResult("Failed to import binary");
@@ -1663,8 +1708,13 @@ public class GhidraCliBridge extends GhidraScript {
                         }
                     }
                 }
-                java.lang.reflect.Method releaseMethod = loadResults.getClass().getMethod("release", Object.class);
-                releaseMethod.invoke(loadResults, consumer);
+                if (explicitLoad && loadResults instanceof AutoCloseable) {
+                    // the builder's results are released by closing them
+                    ((AutoCloseable) loadResults).close();
+                } else {
+                    java.lang.reflect.Method releaseMethod = loadResults.getClass().getMethod("release", Object.class);
+                    releaseMethod.invoke(loadResults, consumer);
+                }
             } catch (Exception reflectEx) {
                 // Fallback: try direct cast for older APIs
                 printerr("Import save warning: " + reflectEx.getMessage());
@@ -1697,11 +1747,19 @@ public class GhidraCliBridge extends GhidraScript {
             JsonObject result = new JsonObject();
             result.addProperty("status", "success");
             result.addProperty("program", programName);
+            if (notEmpty(loaderName)) result.addProperty("loader", loaderName);
+            if (notEmpty(languageId)) result.addProperty("language", languageId);
+            if (notEmpty(baseAddr)) result.addProperty("base", baseAddr);
             return result;
 
         } catch (Exception e) {
             return errorResult("Import failed: " + e.getMessage());
         }
+    }
+
+    // Whether an optional string argument was given.
+    private static boolean notEmpty(String value) {
+        return value != null && !value.isEmpty();
     }
 
     private JsonObject handleAnalyze(JsonObject args) {

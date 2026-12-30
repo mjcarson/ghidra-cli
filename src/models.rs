@@ -468,6 +468,108 @@ pub struct ImportResult {
     pub analyzed: bool,
 }
 
+/// How a binary is imported: the loader, language and base address to use.
+///
+/// The default (every field `None`) keeps Ghidra's best-guess import, which
+/// picks the loader and language from the file's header. Headerless code (a
+/// shellcode stage, a memory dump) has no header to guess from, so it needs an
+/// explicit loader such as `BinaryLoader` with a language and base address.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ImportOptions {
+    /// The loader's class name, such as `BinaryLoader` (`None` = best guess)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub loader: Option<String>,
+    /// The language id, such as `x86:LE:32:default`
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub language: Option<String>,
+    /// The compiler spec id, such as `gcc` (`None` = the language's default)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub compiler: Option<String>,
+    /// The address the file's first byte is loaded at
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base: Option<u64>,
+}
+
+impl ImportOptions {
+    /// Options importing a file as raw bytes with `BinaryLoader`
+    ///
+    /// # Arguments
+    ///
+    /// * `language` - The language id, such as `x86:LE:32:default`
+    /// * `base` - The address the file's first byte is loaded at
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use ghidra_cli::models::ImportOptions;
+    ///
+    /// let opts = ImportOptions::raw("x86:LE:32:default", 0x1000);
+    /// assert_eq!(opts.loader.as_deref(), Some("BinaryLoader"));
+    /// ```
+    #[must_use]
+    pub fn raw(language: impl Into<String>, base: u64) -> Self {
+        // the raw loader maps the whole file at the base under the language
+        Self {
+            loader: Some("BinaryLoader".to_string()),
+            language: Some(language.into()),
+            compiler: None,
+            base: Some(base),
+        }
+    }
+
+    /// Whether these options leave the import to Ghidra's best guess
+    #[must_use]
+    pub fn is_best_guess(&self) -> bool {
+        // no field set means nothing overrides the header-driven guess
+        self.loader.is_none()
+            && self.language.is_none()
+            && self.compiler.is_none()
+            && self.base.is_none()
+    }
+
+    /// The base address as the `0x`-prefixed hex string Ghidra's loaders parse
+    #[must_use]
+    pub fn base_hex(&self) -> Option<String> {
+        // loaders parse addresses as hex, so render with the 0x prefix
+        self.base.map(|base| format!("0x{base:x}"))
+    }
+
+    /// The `analyzeHeadless` arguments that apply these options to `-import`
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use ghidra_cli::models::ImportOptions;
+    ///
+    /// let args = ImportOptions::raw("x86:LE:32:default", 0x400000).headless_args();
+    /// assert_eq!(
+    ///     args,
+    ///     ["-loader", "BinaryLoader", "-loader-baseAddr", "0x400000", "-processor", "x86:LE:32:default"]
+    /// );
+    /// ```
+    #[must_use]
+    pub fn headless_args(&self) -> Vec<String> {
+        // collect each set option as its flag and value
+        let mut args = Vec::new();
+        // the loader picks how the file is mapped
+        if let Some(loader) = &self.loader {
+            args.extend(["-loader".to_string(), loader.clone()]);
+        }
+        // the base address is a loader option, passed with the -loader- prefix
+        if let Some(base) = self.base_hex() {
+            args.extend(["-loader-baseAddr".to_string(), base]);
+        }
+        // the language and compiler spec replace the header-derived ones
+        if let Some(language) = &self.language {
+            args.extend(["-processor".to_string(), language.clone()]);
+        }
+        if let Some(compiler) = &self.compiler {
+            args.extend(["-cspec".to_string(), compiler.clone()]);
+        }
+        args
+    }
+}
+
 /// The result of a `read_memory` request.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct MemoryRead {
@@ -834,6 +936,69 @@ pub struct EmulateResult {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Default import options are a best guess and add no headless arguments.
+    #[test]
+    fn import_options_default_is_best_guess() {
+        // nothing set: the header-driven guess stands
+        let opts = ImportOptions::default();
+        assert!(opts.is_best_guess());
+        assert!(opts.headless_args().is_empty());
+        assert_eq!(opts.base_hex(), None);
+    }
+
+    /// Raw options name BinaryLoader, the language and a hex base address.
+    #[test]
+    fn import_options_raw_sets_loader_language_and_base() {
+        // a raw import at 0x10000000 under 32-bit x86
+        let opts = ImportOptions::raw("x86:LE:32:default", 0x1000_0000);
+        assert!(!opts.is_best_guess());
+        assert_eq!(opts.loader.as_deref(), Some("BinaryLoader"));
+        assert_eq!(opts.base_hex().as_deref(), Some("0x10000000"));
+        // the headless flags pass the base as a loader option
+        assert_eq!(
+            opts.headless_args(),
+            [
+                "-loader",
+                "BinaryLoader",
+                "-loader-baseAddr",
+                "0x10000000",
+                "-processor",
+                "x86:LE:32:default"
+            ]
+        );
+    }
+
+    /// A compiler spec alone adds only `-cspec`, and a base of zero still counts.
+    #[test]
+    fn import_options_single_fields() {
+        // the compiler spec alone overrides the guess
+        let cspec = ImportOptions {
+            compiler: Some("gcc".to_string()),
+            ..ImportOptions::default()
+        };
+        assert!(!cspec.is_best_guess());
+        assert_eq!(cspec.headless_args(), ["-cspec", "gcc"]);
+        // a zero base is an explicit choice, not an absent one
+        let zero = ImportOptions {
+            base: Some(0),
+            ..ImportOptions::default()
+        };
+        assert!(!zero.is_best_guess());
+        assert_eq!(zero.headless_args(), ["-loader-baseAddr", "0x0"]);
+    }
+
+    /// Unset options are left out of the serialized form.
+    #[test]
+    fn import_options_serialize_only_set_fields() {
+        // only the language is set, so only it is serialized
+        let opts = ImportOptions {
+            language: Some("ARM:LE:32:v8".to_string()),
+            ..ImportOptions::default()
+        };
+        let value = serde_json::to_value(&opts).expect("options serialize");
+        assert_eq!(value, serde_json::json!({"language": "ARM:LE:32:v8"}));
+    }
 
     /// The bridge emits `operands` as a JSON array of strings; the model must
     /// deserialize it as `Vec<String>` (not a scalar).

@@ -75,7 +75,7 @@ use crate::config::Config;
 use crate::ghidra::bridge::{self, BridgeStartMode, BridgeStatus};
 use crate::ipc::async_client::{long_op_timeout, AsyncBridgeClient, DEFAULT_READ_TIMEOUT};
 use crate::ipc::error::BridgeIpcError;
-use crate::models::{AnalyzeResult, ImportResult, ProgramInfo, Stats};
+use crate::models::{AnalyzeResult, ImportOptions, ImportResult, ProgramInfo, Stats};
 
 pub use comments::Comments;
 pub use diff::Diff;
@@ -953,17 +953,47 @@ impl Ghidra {
         program: Option<&str>,
         analyze: bool,
     ) -> Result<ImportResult> {
+        // a best-guess import is an import with default options
+        self.import_with(binary, program, analyze, &ImportOptions::default())
+            .await
+    }
+
+    /// Import a binary into the running bridge with a chosen loader, language
+    /// and base address, open it, and optionally analyze.
+    ///
+    /// Default options give the same best-guess import as [`Ghidra::import`].
+    ///
+    /// # Arguments
+    ///
+    /// * `binary` - Path to the binary file on disk
+    /// * `program` - Optional explicit program name (defaults to the file name)
+    /// * `analyze` - Whether to run auto-analysis after import
+    /// * `options` - The loader, language and base address to import with
+    ///
+    /// # Examples
+    ///
+    /// ```no_run
+    /// # use ghidra_cli::Ghidra;
+    /// # use ghidra_cli::models::ImportOptions;
+    /// # async fn demo(ghidra: Ghidra) -> anyhow::Result<()> {
+    /// let opts = ImportOptions::raw("x86:LE:32:default", 0x1000);
+    /// let res = ghidra.import_with("stage.bin", None, true, &opts).await?;
+    /// println!("imported {} raw", res.program);
+    /// # Ok(()) }
+    /// ```
+    #[instrument(name = "Ghidra::import_with", skip_all, err(Debug))]
+    pub async fn import_with(
+        &self,
+        binary: impl AsRef<Path>,
+        program: Option<&str>,
+        analyze: bool,
+        options: &ImportOptions,
+    ) -> Result<ImportResult> {
         // resolve the path and send the (long-running) import command
         let binary = binary.as_ref();
         let value = self
             .inner
-            .send_long(
-                "import",
-                Some(json!({
-                    "binary_path": binary.to_string_lossy(),
-                    "program": program,
-                })),
-            )
+            .send_long("import", Some(import_args(binary, program, options)))
             .await?;
 
         // determine the program name: explicit override, else what the bridge reported
@@ -1063,6 +1093,8 @@ pub struct GhidraBuilder {
     auto_recover: bool,
     /// Optional ceiling on long operations (import/analyze/script).
     op_timeout: Option<Duration>,
+    /// The loader, language and base address [`GhidraBuilder::import`] uses.
+    import_options: ImportOptions,
 }
 
 impl Default for GhidraBuilder {
@@ -1077,6 +1109,7 @@ impl Default for GhidraBuilder {
             projects_dir: None,
             auto_recover: true,
             op_timeout: None,
+            import_options: ImportOptions::default(),
         }
     }
 }
@@ -1159,6 +1192,18 @@ impl GhidraBuilder {
         self
     }
 
+    /// Choose the loader, language and base address [`GhidraBuilder::import`]
+    /// imports with (default: Ghidra's best guess from the file's header).
+    ///
+    /// # Arguments
+    ///
+    /// * `options` - The import options to use
+    pub fn import_options(mut self, options: ImportOptions) -> Self {
+        // record the options every import case passes on
+        self.import_options = options;
+        self
+    }
+
     /// Connect to the project's bridge, starting it if needed, and open the
     /// configured program (if any). The project must already exist on disk; to
     /// create one from a binary use [`GhidraBuilder::import`].
@@ -1223,7 +1268,8 @@ impl GhidraBuilder {
     /// Mirrors the CLI's three-case import flow: import into a running bridge;
     /// start (project mode) then import into an existing project; or bootstrap a
     /// brand-new project via a clean one-shot import before starting the
-    /// persistent bridge in process mode.
+    /// persistent bridge in process mode. Every case imports with the
+    /// options from [`GhidraBuilder::import_options`].
     ///
     /// # Arguments
     ///
@@ -1257,6 +1303,7 @@ impl GhidraBuilder {
         let project_path = resolve_project_path(self.project.as_deref(), &config)?;
         let install = resolve_install(self.ghidra_install.as_deref(), &config)?;
         let requested = self.program.clone();
+        let options = self.import_options.clone();
 
         // CASE 1: a bridge is already running -> TCP import into it
         if let Some(port) = bridge::is_bridge_running(&project_path) {
@@ -1268,7 +1315,7 @@ impl GhidraBuilder {
                 self.op_timeout,
             );
             let result = ghidra
-                .import(&binary, requested.as_deref(), analyze)
+                .import_with(&binary, requested.as_deref(), analyze, &options)
                 .await?;
             return Ok((ghidra, result));
         }
@@ -1289,7 +1336,7 @@ impl GhidraBuilder {
                 self.op_timeout,
             );
             let result = ghidra
-                .import(&binary, requested.as_deref(), analyze)
+                .import_with(&binary, requested.as_deref(), analyze, &options)
                 .await?;
             return Ok((ghidra, result));
         }
@@ -1300,7 +1347,8 @@ impl GhidraBuilder {
         let idir = install.clone();
         let bin = binary.clone();
         let program_name =
-            spawn_blocking(move || bridge::import_oneshot(&pp, &bin, &idir)).await??;
+            spawn_blocking(move || bridge::import_oneshot_with(&pp, &bin, &idir, &options))
+                .await??;
 
         let pp2 = project_path.clone();
         let idir2 = install.clone();
@@ -1539,6 +1587,41 @@ pub fn stop_bridge_if_running(projects_dir: Option<&Path>, project: &str) -> Res
     Ok(true)
 }
 
+/// The bridge `import` command's JSON arguments.
+///
+/// Only the options that are set are sent, so a best-guess import sends the
+/// same arguments as a bridge that predates the options.
+///
+/// # Arguments
+///
+/// * `binary` - Path to the binary file on disk
+/// * `program` - Optional explicit program name
+/// * `options` - The loader, language and base address to import with
+fn import_args(binary: &Path, program: Option<&str>, options: &ImportOptions) -> Value {
+    // the path and requested name are always sent
+    let mut args = json!({
+        "binary_path": binary.to_string_lossy(),
+        "program": program,
+    });
+    // add each set option under the key the bridge's handleImport reads
+    let map = args
+        .as_object_mut()
+        .expect("import args are built as an object");
+    if let Some(loader) = &options.loader {
+        map.insert("loader".to_string(), json!(loader));
+    }
+    if let Some(language) = &options.language {
+        map.insert("language".to_string(), json!(language));
+    }
+    if let Some(compiler) = &options.compiler {
+        map.insert("compiler".to_string(), json!(compiler));
+    }
+    if let Some(base) = options.base_hex() {
+        map.insert("base".to_string(), json!(base));
+    }
+    args
+}
+
 /// Whether a Ghidra project already exists on disk for the given path.
 ///
 /// analyzeHeadless materializes a project as sibling `<name>.gpr`/`<name>.rep`
@@ -1565,6 +1648,47 @@ mod tests {
     use std::io::{BufRead, BufReader, Write};
     use std::net::TcpListener;
     use std::sync::atomic::AtomicUsize;
+
+    /// A best-guess import sends only the path and program name.
+    #[test]
+    fn import_args_best_guess_sends_no_options() {
+        // default options add no keys to the bridge arguments
+        let args = import_args(Path::new("/tmp/a.bin"), None, &ImportOptions::default());
+        assert_eq!(args, json!({"binary_path": "/tmp/a.bin", "program": null}));
+    }
+
+    /// A raw import sends the loader, language and hex base the bridge reads.
+    #[test]
+    fn import_args_raw_sends_loader_language_and_base() {
+        // every set option lands under its handleImport key
+        let opts = ImportOptions {
+            compiler: Some("windows".to_string()),
+            ..ImportOptions::raw("x86:LE:64:default", 0x1_8000_0000)
+        };
+        let args = import_args(Path::new("/tmp/s.bin"), Some("stage"), &opts);
+        assert_eq!(
+            args,
+            json!({
+                "binary_path": "/tmp/s.bin",
+                "program": "stage",
+                "loader": "BinaryLoader",
+                "language": "x86:LE:64:default",
+                "compiler": "windows",
+                "base": "0x180000000",
+            })
+        );
+    }
+
+    /// The builder carries its import options, defaulting to a best guess.
+    #[test]
+    fn builder_records_import_options() {
+        // an untouched builder imports by best guess
+        assert!(GhidraBuilder::default().import_options.is_best_guess());
+        // a set option is kept for every import case
+        let opts = ImportOptions::raw("MIPS:BE:32:default", 0x8000_0000);
+        let builder = GhidraBuilder::default().import_options(opts.clone());
+        assert_eq!(builder.import_options, opts);
+    }
 
     /// RAII guard that fakes a bridge's discovery files for a scratch project
     /// and removes them on drop (even when the test panics).

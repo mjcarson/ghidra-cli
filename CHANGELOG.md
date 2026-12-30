@@ -9,6 +9,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- `ImportOptions` (`loader`, `language`, `compiler`, `base`), with
+  `ImportOptions::raw(language, base)` for `BinaryLoader`, applied by
+  `Ghidra::import_with` and `GhidraBuilder::import_options`. Headerless code
+  that Ghidra's best guess rejects with `No load spec found` (shellcode
+  stages, dumps) now imports at a chosen language and base. The bridge's
+  `import` command loads explicit options through Ghidra 12's `ProgramLoader`
+  builder, and the one-shot headless import passes `-loader`,
+  `-loader-baseAddr`, `-processor` and `-cspec`. Default options keep the
+  best-guess import, so `Ghidra::import` and `bridge::import_oneshot` are
+  unchanged.
+- `create_function` disassembles undefined bytes at the entry before creating
+  the function, so code no analysis reached (a raw stage's entry, a thread
+  start) gets a function with a body. Its result reports `disassembled`.
+
 - `Functions::rename_batch`, `Symbols::rename_batch`, `Comments::set_batch` —
   apply a whole list of renames or comments in one bridge call
   (`rename_function_batch`, `symbol_rename_batch`, `comment_set_batch`), inside

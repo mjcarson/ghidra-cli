@@ -31,7 +31,27 @@ println!("{} functions", funcs.len());
 | `.auto_recover(bool)` | Transparently restart a crashed bridge (default: `true`). |
 | `.op_timeout(duration)` | Cap long operations (default: unset — `GHIDRA_CLI_OP_TIMEOUT` env behavior). |
 | `.connect()` | Connect to (starting if needed) the bridge for the project. |
+| `.import_options(opts)` | Choose the loader, language and base address `.import` uses (default: Ghidra's best guess). |
 | `.import(binary)` | Create a project by importing a binary, then connect. |
+
+### Import options
+
+`ImportOptions { loader, language, compiler, base }` replaces Ghidra's
+best-guess import, which reads the file's header to pick a loader and language.
+Headerless code (shellcode stages, memory dumps) has no header, so the best
+guess fails with `No load spec found`. `ImportOptions::raw(language, base)`
+imports such a file with `BinaryLoader`, mapping its first byte at `base` under
+`language` (a language id such as `x86:LE:32:default`). The builder's import
+takes them through `.import_options(opts)`; on a connected handle,
+`Ghidra::import_with(binary, program, analyze, &opts)` imports into the running
+bridge. Default options keep the best-guess import, and `Ghidra::import` is
+`import_with` with defaults.
+
+Over TCP the bridge's `import` command reads the optional `loader`, `language`,
+`compiler` and `base` (`0x`-hex) arguments and loads through Ghidra's
+`ProgramLoader` builder, passing the base as the `-loader-baseAddr` loader
+option. The one-shot headless import passes `-loader`, `-loader-baseAddr`,
+`-processor` and `-cspec` to `analyzeHeadless`.
 
 You can also connect to a known port directly with
 `Ghidra::connect_to_port(port)`; such port-only handles know no project

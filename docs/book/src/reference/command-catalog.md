@@ -17,7 +17,7 @@ wrappers over these.
 
 | Bridge command | Purpose |
 |----------------|---------|
-| `import` | Import a binary. |
+| `import` | Import a binary, by best guess or with an explicit `loader`, `language`, `compiler` and `base`. |
 | `analyze` | Run auto-analysis. |
 | `list_programs` | List programs in the project. |
 | `open_program` | Open/switch program. |
@@ -35,7 +35,7 @@ wrappers over these.
 | `decompile` | Decompile a function. |
 | `disasm` | Disassemble. |
 | `find_calls` | Call sites that call a target (its callers). |
-| `create_function` | Create a function. |
+| `create_function` | Create a function; undefined bytes at the entry are disassembled first (reported as `disassembled`). |
 | `delete_function` | Delete a function. |
 | `rename_function` | Rename a function. |
 | `rename_function_batch` | Rename many functions in one call, one transaction, and one save; one result row per item. |

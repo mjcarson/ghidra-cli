@@ -5,6 +5,10 @@ mod filter;
 mod format;
 mod ghidra;
 mod ipc;
+// the bridge module's import options live in the library's models; the CLI
+// uses only a few of them
+#[allow(dead_code)]
+mod models;
 mod query;
 
 use clap::Parser;

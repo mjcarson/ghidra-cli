@@ -310,6 +310,110 @@ fn apply_java_home(cmd: &mut Command, ghidra_install_dir: &Path) {
     }
 }
 
+/// The heap size every bridge launch gives the Ghidra JVM, when one is set
+///
+/// Process-wide because auto-recovery relaunches the bridge from deep inside a
+/// command, where no launch options are threaded through.
+static MAX_MEMORY: std::sync::RwLock<Option<String>> = std::sync::RwLock::new(None);
+
+/// The environment variable `analyzeHeadless` reads its JVM heap size from
+const HEADLESS_MAXMEM_VAR: &str = "GHIDRA_HEADLESS_MAXMEM";
+
+/// The environment variable every Ghidra launcher reads its JVM heap size from
+const MAXMEM_VAR: &str = "GHIDRA_MAXMEM";
+
+/// Sets the heap size every later bridge launch gives the Ghidra JVM
+///
+/// Applies to `start_bridge`, the one-shot import, and every auto-recovery
+/// restart, as `GHIDRA_HEADLESS_MAXMEM` on the launched process. A
+/// `GHIDRA_HEADLESS_MAXMEM` or `GHIDRA_MAXMEM` already set in this process's
+/// environment wins. Validate the value with [`parse_max_memory`] first.
+///
+/// # Arguments
+///
+/// * `value` - The heap size (e.g. `4G`), or `None` to keep Ghidra's default
+pub fn set_max_memory(value: Option<String>) {
+    // a poisoned lock only means another thread panicked mid-write
+    *MAX_MEMORY
+        .write()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = value;
+}
+
+/// The heap size bridge launches give the Ghidra JVM, when one is set
+pub fn max_memory() -> Option<String> {
+    // a poisoned lock only means another thread panicked mid-write
+    MAX_MEMORY
+        .read()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clone()
+}
+
+/// Parses a JVM heap size of the form `<digits>[MG]` (e.g. `4G`, `6144M`)
+///
+/// Returns the size with its unit upper-cased.
+///
+/// # Arguments
+///
+/// * `value` - The heap size to check
+pub fn parse_max_memory(value: &str) -> Result<String> {
+    // split the trailing unit (megabytes or gigabytes) off the digits
+    let trimmed = value.trim();
+    let unit = trimmed.chars().last().map(|unit| unit.to_ascii_uppercase());
+    let digits = trimmed
+        .strip_suffix(['M', 'G', 'm', 'g'])
+        .unwrap_or_default();
+    // the count is a positive whole number
+    let valid = !digits.is_empty()
+        && digits.bytes().all(|byte| byte.is_ascii_digit())
+        && digits.bytes().any(|byte| byte != b'0');
+    if !valid {
+        anyhow::bail!(
+            "'{value}' is not a JVM heap size: use a whole number of megabytes or \
+             gigabytes, like 4G or 6144M"
+        );
+    }
+    Ok(format!("{digits}{}", unit.unwrap_or('G')))
+}
+
+/// Decides the heap size a bridge launch sets on its child, if any
+///
+/// An inherited `GHIDRA_HEADLESS_MAXMEM` or `GHIDRA_MAXMEM` is the operator's
+/// explicit choice, so the configured size never overrides it.
+///
+/// # Arguments
+///
+/// * `configured` - The size set with [`set_max_memory`], if any
+/// * `inherited_headless` - This process's `GHIDRA_HEADLESS_MAXMEM`, if set
+/// * `inherited_general` - This process's `GHIDRA_MAXMEM`, if set
+fn heap_override(
+    configured: Option<String>,
+    inherited_headless: Option<&std::ffi::OsStr>,
+    inherited_general: Option<&std::ffi::OsStr>,
+) -> Option<String> {
+    // an empty variable is unset as far as Ghidra's scripts are concerned
+    let set = |value: Option<&std::ffi::OsStr>| value.is_some_and(|value| !value.is_empty());
+    if set(inherited_headless) || set(inherited_general) {
+        return None;
+    }
+    configured
+}
+
+/// Sets the configured JVM heap size on a bridge launch command
+///
+/// # Arguments
+///
+/// * `cmd` - The `analyzeHeadless` command about to be spawned
+fn apply_max_memory(cmd: &mut Command) {
+    // read what this process inherited against what was configured
+    let headless = std::env::var_os(HEADLESS_MAXMEM_VAR);
+    let general = std::env::var_os(MAXMEM_VAR);
+    let size = heap_override(max_memory(), headless.as_deref(), general.as_deref());
+    if let Some(size) = size {
+        info!("Giving the Ghidra JVM a {} heap", size);
+        cmd.env(HEADLESS_MAXMEM_VAR, size);
+    }
+}
+
 /// Classifies one-shot import output lines and keeps a bounded tail
 ///
 /// `analyzeHeadless` prints its abort reasons to stdout (e.g. Ghidra 12.1+'s
@@ -467,6 +571,7 @@ pub fn import_oneshot_with(
         .args(options.headless_args());
 
     apply_java_home(&mut cmd, ghidra_install_dir);
+    apply_max_memory(&mut cmd);
 
     cmd.stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -605,6 +710,7 @@ pub fn start_bridge(
         .arg(&port_file);
 
     apply_java_home(&mut cmd, ghidra_install_dir);
+    apply_max_memory(&mut cmd);
 
     cmd.stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -1112,6 +1218,50 @@ pub fn find_headless_script(ghidra_install_dir: &Path) -> Result<PathBuf> {
 mod tests {
     use super::*;
     use std::cell::Cell;
+
+    /// Heap sizes parse as a whole number of megabytes or gigabytes.
+    #[test]
+    fn parse_max_memory_accepts_megabytes_and_gigabytes() {
+        // both units, either case, normalize to an upper-case unit
+        assert_eq!(parse_max_memory("4G").unwrap(), "4G");
+        assert_eq!(parse_max_memory("6144m").unwrap(), "6144M");
+        assert_eq!(parse_max_memory(" 8g ").unwrap(), "8G");
+        // a missing or unknown unit, a fraction, zero, or nothing are refused
+        for bad in ["4", "4K", "4.5G", "0G", "G", "", "-4G", "4GB", "4é"] {
+            assert!(parse_max_memory(bad).is_err(), "{bad:?} should be refused");
+        }
+    }
+
+    /// An inherited heap variable wins over the configured size.
+    #[test]
+    fn heap_override_defers_to_inherited_variables() {
+        let configured = || Some("4G".to_owned());
+        // nothing inherited: the configured size is set
+        assert_eq!(
+            heap_override(configured(), None, None).as_deref(),
+            Some("4G")
+        );
+        // either inherited variable is the operator's choice
+        assert_eq!(heap_override(configured(), Some("8G".as_ref()), None), None);
+        assert_eq!(heap_override(configured(), None, Some("2G".as_ref())), None);
+        // an empty inherited variable counts as unset
+        assert_eq!(
+            heap_override(configured(), Some("".as_ref()), Some("".as_ref())).as_deref(),
+            Some("4G")
+        );
+        // nothing configured sets nothing
+        assert_eq!(heap_override(None, None, None), None);
+    }
+
+    /// The configured heap size reads back as set.
+    #[test]
+    fn set_max_memory_round_trips() {
+        // set, read, then clear so other tests see the default
+        set_max_memory(Some("4G".to_owned()));
+        assert_eq!(max_memory().as_deref(), Some("4G"));
+        set_max_memory(None);
+        assert_eq!(max_memory(), None);
+    }
 
     #[test]
     fn import_scan_captures_stdout_abort() {
